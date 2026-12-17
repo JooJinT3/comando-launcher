@@ -1,0 +1,34 @@
+#include <windows.h>
+
+1 24 "app.manifest"
+
+1 ICON "icon.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041604b0"
+        BEGIN
+            VALUE "CompanyName", "Comando Launcher"
+            VALUE "FileDescription", "Comando Launcher - catalogo de filmes e series"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "comando-launcher"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Comando Launcher"
+            VALUE "OriginalFilename", "comando-launcher.exe"
+            VALUE "ProductName", "Comando Launcher"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x416, 1200
+    END
+END
