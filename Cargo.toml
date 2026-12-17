@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-eframe = { version = "0.31", features = ["persistence"] }
+eframe = { version = "0.31", features = ["persistence", "wgpu"] }
 egui = "0.31"
 egui_extras = { version = "0.31", features = ["all_loaders"] }
 image = { version = "0.25", features = ["jpeg", "png"] }

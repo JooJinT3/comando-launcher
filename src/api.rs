@@ -15,7 +15,7 @@ pub struct Api {
     pinned: reqwest::blocking::Client,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PostQuery {
     /// ids de categoria (OR no servidor) — usado só quando beneficial
     pub categories: Vec<u64>,

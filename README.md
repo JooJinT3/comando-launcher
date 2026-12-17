@@ -58,7 +58,7 @@
 
 [**v0.1.0 - Captação de capas e Interface refinada**](https://github.com/JooJinT3/comando-launcher/releases/tag/v0.1.0)
 
-- Executável: `dist/comando-launcher.exe` (27.4 MB)
+- Executável: `comando-launcher.exe` (27.5 MB)
 - Windows 10+
 
 ### Alternativa (Compilação Fonte)
@@ -86,10 +86,9 @@ cargo build --release
 
 ```
 comando-launcher/
+├── comando-launcher.exe # Executável Windows (raiz do projeto)
+├── ComandoLauncher/  # Catálogos, caches, downloads e preferências
 ├── src/              # Código-fonte Rust
-├── dist/             # Arquivos de distribuição
-│   ├── comando-launcher.exe  # Executável Windows
-│   └── ComandoLauncher/      # Catálogos e caches
 ├── .gitignore        # Padrões de versionamento
 ├── Cargo.toml        # Dependências Rust
 └── README.md         # Esta página

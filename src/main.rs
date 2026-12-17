@@ -26,6 +26,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
 
@@ -86,25 +87,54 @@ pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(229, 9, 20);
 pub const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(255, 70, 85);
 
 fn style_dark(ctx: &egui::Context) {
+    use egui::{Color32 as C, FontFamily, FontId, TextStyle};
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    // fundo quase preto azulado — clima de cinema/streaming
-    style.visuals.window_fill = egui::Color32::from_rgb(10, 10, 14);
-    style.visuals.panel_fill = egui::Color32::from_rgb(16, 16, 22);
-    style.visuals.faint_bg_color = egui::Color32::from_rgb(24, 24, 33);
-    style.visuals.extreme_bg_color = egui::Color32::from_rgb(7, 7, 10);
-    style.visuals.hyperlink_color = egui::Color32::from_rgb(96, 165, 250);
-    style.visuals.selection.bg_fill = egui::Color32::from_rgba_premultiplied(229, 9, 20, 90);
+    // fundo azul-escuro profundo — clima de cinema/streaming
+    style.visuals.window_fill = C::from_rgb(11, 12, 19);
+    style.visuals.panel_fill = C::from_rgb(14, 15, 23);
+    style.visuals.faint_bg_color = C::from_rgb(24, 26, 38);
+    style.visuals.extreme_bg_color = C::from_rgb(8, 9, 14);
+    style.visuals.code_bg_color = C::from_rgb(24, 26, 38);
+    style.visuals.hyperlink_color = C::from_rgb(110, 175, 255);
+    style.visuals.window_stroke = egui::Stroke::new(1.0_f32, C::from_rgb(46, 49, 70));
+    style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+    style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    style.visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 24,
+        spread: 0,
+        color: C::from_black_alpha(130),
+    };
+    style.visuals.selection.bg_fill = C::from_rgba_unmultiplied(229, 9, 20, 105);
     style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_SOFT);
-    // botões: cantos mais arredondados e preenchimento sutil
-    style.visuals.widgets.noninteractive.bg_stroke.color = egui::Color32::from_rgb(38, 38, 50);
-    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(32, 32, 44);
-    style.visuals.widgets.inactive.bg_stroke.color = egui::Color32::from_rgb(48, 48, 64);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 48, 66);
-    style.visuals.widgets.hovered.bg_stroke.color = egui::Color32::from_rgb(70, 70, 95);
+    // botões/superfícies: azul-ardósia com bordas sutis e texto mais claro
+    style.visuals.widgets.noninteractive.bg_fill = C::from_rgb(20, 22, 33);
+    style.visuals.widgets.noninteractive.weak_bg_fill = C::from_rgb(20, 22, 33);
+    style.visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0_f32, C::from_rgb(40, 43, 62));
+    style.visuals.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0_f32, C::from_rgb(218, 221, 235));
+    style.visuals.widgets.inactive.bg_fill = C::from_rgb(30, 32, 47);
+    style.visuals.widgets.inactive.weak_bg_fill = C::from_rgb(30, 32, 47);
+    style.visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0_f32, C::from_rgb(52, 56, 80));
+    style.visuals.widgets.inactive.fg_stroke =
+        egui::Stroke::new(1.0_f32, C::from_rgb(222, 225, 238));
+    style.visuals.widgets.hovered.bg_fill = C::from_rgb(46, 49, 72);
+    style.visuals.widgets.hovered.weak_bg_fill = C::from_rgb(46, 49, 72);
+    style.visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0_f32, C::from_rgb(88, 94, 132));
+    style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, C::WHITE);
     style.visuals.widgets.active.bg_fill = ACCENT;
-    style.visuals.widgets.active.bg_stroke.color = ACCENT_SOFT;
-    style.visuals.widgets.open.bg_fill = egui::Color32::from_rgb(40, 40, 56);
+    style.visuals.widgets.active.weak_bg_fill = ACCENT;
+    style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_SOFT);
+    style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, C::WHITE);
+    style.visuals.widgets.open.bg_fill = C::from_rgb(38, 41, 62);
+    style.visuals.widgets.open.weak_bg_fill = C::from_rgb(38, 41, 62);
+    style.visuals.widgets.open.bg_stroke =
+        egui::Stroke::new(1.0_f32, C::from_rgb(70, 76, 108));
+    style.visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, C::WHITE);
     // cantos arredondados nos widgets
     for w in [
         &mut style.visuals.widgets.noninteractive,
@@ -113,7 +143,29 @@ fn style_dark(ctx: &egui::Context) {
         &mut style.visuals.widgets.active,
         &mut style.visuals.widgets.open,
     ] {
-        w.corner_radius = egui::CornerRadius::same(8);
+        w.corner_radius = egui::CornerRadius::same(9);
     }
+    // tipografia maior e mais legível
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(13.0, FontFamily::Monospace),
+    );
+    // espaçamento mais arejado + scrollbar fina flutuante
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(11.0, 5.0);
+    style.spacing.interact_size.y = 24.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
     ctx.set_style(style);
 }

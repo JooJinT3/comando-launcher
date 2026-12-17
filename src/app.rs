@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, PostQuery};
 use crate::genre;
-use crate::ACCENT;
+use crate::{ACCENT, ACCENT_SOFT};
 use crate::model::{AudioType, Filters, MagnetLink, Movie, MovieLite, SortMode, KNOWN_GENRES};
 use crate::torrent::{Cmd, DlState, DownloadInfo, TorrentManager};
 
@@ -292,8 +293,15 @@ fn save_prefs(p: &Prefs) {
 // ---------------- background fetch ----------------
 
 enum BgMsg {
+    Total { key: u64, total_pages: u32 },
     Page { key: u64, movies: Vec<Movie>, total_pages: u32 },
-    Done { key: u64, truncated: bool },
+    Retrying { key: u64, remaining: u32 },
+    PageFailed { key: u64 },
+    Done {
+        key: u64,
+        truncated: bool,
+        error: Option<String>,
+    },
 }
 
 fn query_key(f: &Filters) -> String {
@@ -319,9 +327,21 @@ fn spawn_fetch_full(api: Arc<Api>, key: u64, tx: std::sync::mpsc::Sender<BgMsg>)
                 search: String::new(),
                 page: 1,
             };
-            let total_pages = api.total_pages(&base).unwrap_or(1).min(MAX_PAGES);
+            let total_pages = match api.total_pages(&base) {
+                Ok(n) => n.min(MAX_PAGES),
+                Err(e) => {
+                    eprintln!("[WARN] total_pages falhou: {}", e);
+                    let _ = tx.send(BgMsg::Done {
+                        key,
+                        truncated: false,
+                        error: Some("Sem conexão com o site do catálogo".into()),
+                    });
+                    return;
+                }
+            };
 
             eprintln!("[INFO] Total de páginas: {}", total_pages);
+            let _ = tx.send(BgMsg::Total { key, total_pages });
 
             // páginas que falharem na 1ª tentativa são retentadas no final
             let failed = std::sync::Mutex::new(Vec::<u32>::new());
@@ -365,30 +385,36 @@ fn spawn_fetch_full(api: Arc<Api>, key: u64, tx: std::sync::mpsc::Sender<BgMsg>)
             let pending: Vec<u32> = std::mem::take(&mut *failed.lock().unwrap());
             if !pending.is_empty() {
                 eprintln!("[INFO] Retentando {} páginas que falharam", pending.len());
-                for page in pending {
+                let _ = tx.send(BgMsg::Retrying {
+                    key,
+                    remaining: pending.len() as u32,
+                });
+                for (i, page) in pending.iter().enumerate() {
                     let mut q = base.clone();
-                    q.page = page;
+                    q.page = *page;
                     match api.fetch_page(&q) {
                         Ok(movies) => {
-                            if !movies.is_empty() {
-                                let _ = tx.send(BgMsg::Page {
-                                    key,
-                                    movies,
-                                    total_pages,
-                                });
-                            }
+                            let _ = tx.send(BgMsg::Page {
+                                key,
+                                movies,
+                                total_pages,
+                            });
                         }
                         Err(e) => {
                             eprintln!("[WARN] Retry falhou na página {}: {}", page, e);
+                            let _ = tx.send(BgMsg::PageFailed { key });
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    if i + 1 < pending.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
                 }
             }
 
             let _ = tx.send(BgMsg::Done {
                 key,
                 truncated: total_pages >= MAX_PAGES,
+                error: None,
             });
         })
         .ok();
@@ -1127,6 +1153,58 @@ fn paint_detail_gradient(ui: &mut egui::Ui, m: &Movie) {
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
+/// glow radial suave (elíptico): centro na cor/alpha, borda transparente.
+/// Uso em halos de luz, partículas grandes e iluminação de destaque.
+fn paint_radial_glow(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    rx: f32,
+    ry: f32,
+    color: egui::Color32,
+    alpha: u8,
+) {
+    if alpha == 0 || rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    const N: usize = 32;
+    let mut mesh = egui::Mesh::default();
+    let center_col =
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+    let edge = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    mesh.colored_vertex(center, center_col);
+    for i in 0..=N {
+        let a = i as f32 / N as f32 * std::f32::consts::TAU;
+        mesh.colored_vertex(
+            center + egui::vec2(a.cos() * rx, a.sin() * ry),
+            edge,
+        );
+    }
+    for i in 0..N {
+        mesh.add_triangle(0, (i + 1) as u32, (i + 2) as u32);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// gradiente vertical linear entre `top` e `bottom` num retângulo.
+fn paint_vertical_gradient(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    top: egui::Color32,
+    bottom: egui::Color32,
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 3);
+    mesh.add_triangle(0, 3, 2);
+    p.add(egui::Shape::mesh(mesh));
+}
+
 /// FX de projetor do splash: cones de luz saindo dos cantos superiores
 /// convergindo pro centro, uma faixa clara varrendo a tela e poeira
 /// flutuando nos feixes. `elapsed` anima; `fade` é o alpha global.
@@ -1159,13 +1237,23 @@ fn paint_projector_fx(ui: &mut egui::Ui, elapsed: f32, fade: f32) {
             + rect.width() * (if left { 0.05 } else { 0.95 })
             + sway * rect.width();
         let apex = Pos2::new(apex_x, rect.min.y - 12.0);
+        // halo quente no bocal do projetor (pulsa de leve)
+        let halo = 0.55 + 0.45 * (t * 1.4 + side * 1.7).sin().abs();
+        paint_radial_glow(
+            ui.painter(),
+            Pos2::new(apex_x, rect.min.y),
+            rect.width() * 0.15,
+            rect.height() * 0.20,
+            C::from_rgb(255, 232, 190),
+            (44.0 * halo * fade) as u8,
+        );
         let base_y = rect.min.y + rect.height() * 0.70;
         // base do feixe: segmento largo deslocado pro lado oposto —
         // os dois cones se cruzam no centro (estilo projetor duplo)
         let (fx0, fx1) = if left { (0.10, 0.72) } else { (0.28, 0.90) };
         let s = sway * 1.6;
         for (spread, apex_a, base_a) in
-            [(1.0f32, 0.14f32, 0.0f32), (1.55, 0.06, 0.0)]
+            [(1.0f32, 0.20f32, 0.0f32), (1.55, 0.085, 0.0)]
         {
             let x0 = rect.min.x + rect.width() * (fx0 + s) - rect.width() * 0.06 * (spread - 1.0);
             let x1 = rect.min.x + rect.width() * (fx1 + s) + rect.width() * 0.06 * (spread - 1.0);
@@ -1195,7 +1283,7 @@ fn paint_projector_fx(ui: &mut egui::Ui, elapsed: f32, fade: f32) {
                 let x = bx + band_w * ix as f32 / NB as f32;
                 let u = ix as f32 / NB as f32;
                 // perfil senoidal: 0 nas bordas → pico no centro da faixa
-                let a = (u * std::f32::consts::PI).sin() * 0.085;
+                let a = (u * std::f32::consts::PI).sin() * 0.11;
                 row.push(vtx(&mut mesh, Pos2::new(x, y), warm(a)));
             }
             if iy > 0 {
@@ -1211,7 +1299,7 @@ fn paint_projector_fx(ui: &mut egui::Ui, elapsed: f32, fade: f32) {
 
     // ---------- 3) poeira flutuando nos feixes ----------
     let painter = ui.painter().clone();
-    for i in 0..26u32 {
+    for i in 0..46u32 {
         let h = |k: u32| -> f32 {
             let x = (i.wrapping_mul(2654435761) ^ k.wrapping_mul(2246822519)) >> 8;
             (x % 1000) as f32 / 1000.0
@@ -1223,9 +1311,23 @@ fn paint_projector_fx(ui: &mut egui::Ui, elapsed: f32, fade: f32) {
         let y = rect.min.y
             + ((h(2) * rect.height() + t * speed) % rect.height().max(1.0));
         let tw = (t * 0.6 + h(1) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-        let a = 0.04 + tw * 0.09;
-        let r = 0.8 + h(3) * 1.7;
-        painter.circle_filled(Pos2::new(x, y), r, warm(a));
+        if i % 7 == 0 {
+            // bokeh morno flutuando no feixe
+            let r = 6.0 + h(3) * 9.0;
+            let a = ((0.05 + tw * 0.08) * fade * 255.0) as u8;
+            paint_radial_glow(
+                &painter,
+                Pos2::new(x, y),
+                r * 1.5,
+                r * 1.5,
+                C::from_rgb(255, 230, 190),
+                a,
+            );
+        } else {
+            let a = 0.06 + tw * 0.13;
+            let r = 0.9 + h(3) * 2.0;
+            painter.circle_filled(Pos2::new(x, y), r, warm(a));
+        }
     }
 }
 
@@ -1313,7 +1415,18 @@ fn paint_ambient_fx(
     const SPD: [f32; 6] = [0.50, -0.38, 0.44, -0.30, 0.36, -0.52];
     for (i, c) in colors.iter().enumerate() {
         let n = i % 6;
-        let col = C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 85);
+        let col = C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 108);
+        // halo suave atrás de cada faixa — iluminação volumétrica
+        let cy = rect.min.y
+            + rect.height() * (BASE_Y[n] + AMP[n] * (t * 0.18 + i as f32 * 1.37).sin());
+        paint_radial_glow(
+            &painter,
+            Pos2::new(rect.center().x, cy),
+            rect.width() * 0.42 * THICK[n] * 4.2,
+            rect.height() * AMP[n] * 3.4,
+            *c,
+            34,
+        );
         paint_light_wave(
             &painter,
             rect,
@@ -1328,7 +1441,8 @@ fn paint_ambient_fx(
         );
     }
     // motas de poeira subindo devagar, tingidas pelas cores do tema
-    for i in 0..20u32 {
+    // + bokeh/partículas luminosas maiores para dar profundidade
+    for i in 0..46u32 {
         let h = |k: u32| -> f32 {
             let x = (i.wrapping_mul(2654435761) ^ k.wrapping_mul(2246822519)) >> 8;
             (x % 1000) as f32 / 1000.0
@@ -1342,9 +1456,34 @@ fn paint_ambient_fx(
             + rect.height()
             - ((h(2) * rect.height() + t * speed) % rect.height().max(1.0));
         let tw = (t * 0.5 + h(1) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-        let a = (16.0 + tw * 26.0) as u8;
-        let col = C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
-        painter.circle_filled(Pos2::new(x, y), 1.0 + h(3) * 2.2, col);
+        if i % 6 == 0 {
+            // bokeh luminoso com brilho pulsante
+            let base = mix_color(c, C::WHITE, 0.35);
+            let r = 7.0 + h(3) * 10.0;
+            paint_radial_glow(
+                &painter,
+                Pos2::new(x, y),
+                r * 1.6,
+                r * 1.6,
+                base,
+                (18.0 + tw * 34.0) as u8,
+            );
+        } else {
+            // núcleo pequeno + halo discreto
+            let a = (28.0 + tw * 48.0) as u8;
+            let col = C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
+            let r = 1.1 + h(3) * 2.0;
+            let base = mix_color(c, C::WHITE, 0.25);
+            paint_radial_glow(
+                &painter,
+                Pos2::new(x, y),
+                r * 3.2,
+                r * 3.2,
+                base,
+                (a as f32 * 0.35) as u8,
+            );
+            painter.circle_filled(Pos2::new(x, y), r, col);
+        }
     }
 }
 
@@ -1611,6 +1750,19 @@ enum AnimMode {
     Pop,
 }
 
+/// resultado da última sincronização do catálogo — exibido por alguns
+/// segundos no feedback flutuante de progresso
+#[derive(Clone)]
+struct SyncSummary {
+    at: Instant,
+    pages: u32,
+    total: u32,
+    failed: u32,
+    new_titles: u32,
+    truncated: bool,
+    error: Option<String>,
+}
+
 pub struct LauncherApp {
     api: Arc<Api>,
     tm: TorrentManager,
@@ -1633,10 +1785,14 @@ pub struct LauncherApp {
     bg_tx: std::sync::mpsc::Sender<BgMsg>,
     loading_pages: u32,
     loading_total: u32,
+    loading_failed: u32,
+    loading_new: u32,
+    loading_retry: u32,
     loading_done: bool,
     fetch_running: bool,
+    fetch_started: Option<Instant>,
+    sync_summary: Option<SyncSummary>,
     last_sync: Option<Instant>,
-    load_error: Option<String>,
     truncated: bool,
 
     favorites: HashMap<u64, Movie>,
@@ -1893,10 +2049,14 @@ impl LauncherApp {
             bg_tx,
             loading_pages: 0,
             loading_total: 0,
+            loading_failed: 0,
+            loading_new: 0,
+            loading_retry: 0,
             loading_done: true,
             fetch_running: false,
+            fetch_started: None,
+            sync_summary: None,
             last_sync: None,
-            load_error: None,
             truncated: false,
             favorites: prefs.favorites,
             watchlist: prefs.watchlist,
@@ -2012,12 +2172,16 @@ impl LauncherApp {
         // NÃO limpa o catálogo: a biblioteca local já responde os filtros
         // instantaneamente; o fetch só atualiza/expande em background.
         self.fetch_running = true;
+        self.fetch_started = Some(Instant::now());
+        self.sync_summary = None;
         self.last_sync = Some(Instant::now());
         self.loading_done = false;
-        self.load_error = None;
         self.truncated = false;
         self.loading_pages = 0;
         self.loading_total = 0;
+        self.loading_failed = 0;
+        self.loading_new = 0;
+        self.loading_retry = 0;
         self.catalog_key = self.next_key;
         self.next_key += 1;
         let key = self.catalog_key;
@@ -2037,16 +2201,123 @@ impl LauncherApp {
         }
     }
 
+    /// Atualiza o catálogo: analisa todos os posts do site e adiciona
+    /// títulos que não existirem no catálogo atual no cache mais recente.
+    /// Isso é feito sem limpar o catálogo existente — apenas expande.
+    #[allow(dead_code)]
+    fn atualizar_catalogo(&mut self) {
+        let dir = app_base_dir();
+        let api = Api::new().expect("falha ao criar API client");
+        // busca todas as páginas disponíveis (per_page=100 é o limite padrão)
+        let mut pagina = 1u32;
+        let mut novos: Vec<Movie> = Vec::new();
+        loop {
+            let q = PostQuery {
+                page: pagina,
+                ..Default::default()
+            };
+            let result = api.fetch_page(&q);
+            match result {
+                Ok(mut posts) => {
+                    for m in &posts {
+                        if !self.catalog.iter().any(|c| c.id == m.id) {
+                            novos.push(m.clone());
+                        }
+                    }
+                    pagina += 1;
+                    if posts.len() < 100 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("erro ao buscar página {}: {e}", pagina);
+                    break;
+                }
+            }
+        }
+        if novos.is_empty() {
+            println!("já atualizado: nenhum post novo encontrado");
+            return;
+        }
+        // normaliza posters
+        for m in &mut novos {
+            m.poster = m.poster.as_deref().and_then(crate::poster::normalize);
+        }
+        // adiciona no catálogo existente e ordena
+        for m in &novos {
+            self.catalog.push(m.clone());
+        }
+        self.catalog.sort_by(|a, b| b.date.cmp(&a.date));
+        // rebuild index
+        self.catalog_index.clear();
+        for (i, m) in self.catalog.iter().enumerate() {
+            self.catalog_index.insert(m.id, i);
+        }
+        // persiste nos arquivos catalog.jsonl + partições por ano
+        let _ = std::fs::create_dir_all(&dir);
+        // agrupa por ano para catalog_YYYY.jsonl
+        let mut por_ano: HashMap<u32, Vec<Movie>> = HashMap::new();
+        for m in &self.catalog {
+            if let Some(ano) = m.year {
+                por_ano.entry(ano.into()).or_default().push(m.clone());
+            }
+        }
+        for (ano, filmes) in &por_ano {
+            let path = dir.join(format!("catalog_{}.jsonl", ano));
+            let _ = std::fs::write(&path, "");
+            for m in filmes {
+                if let Ok(linha) = serde_json::to_string(&m) {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        let _ = writeln!(f, "{}", linha);
+                    }
+                }
+            }
+        }
+        // escreve o catalog principal
+        let path_main = dir.join("catalog.jsonl");
+        let _ = std::fs::write(&path_main, "");
+        for m in &self.catalog {
+            if let Ok(linha) = serde_json::to_string(&m) {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path_main)
+                {
+                    let _ = writeln!(f, "{}", linha);
+                }
+            }
+        }
+        println!("atualizado: {} posts novos", novos.len());
+        // marca que catálogo foi atualizado
+        self.last_sync = Some(Instant::now());
+        self.loading_done = true;
+    }
+
     fn drain_bg(&mut self) {
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::Total { key, total_pages } => {
+                    if key == self.catalog_key {
+                        self.loading_total = total_pages;
+                    }
+                }
                 BgMsg::Page {
                     key,
                     movies,
                     total_pages,
-                    ..
                 } => {
                     if key == self.catalog_key {
+                        // conta títulos que ainda não existiam no catálogo
+                        // local antes do upsert (captação de novos conteúdos)
+                        let new_count = movies
+                            .iter()
+                            .filter(|m| !self.catalog_index.contains_key(&m.id))
+                            .count() as u32;
+                        self.loading_new += new_count;
                         persist_catalog_batch(&movies);
                         for m in movies {
                             self.upsert_movie(m);
@@ -2054,14 +2325,57 @@ impl LauncherApp {
                         // conta páginas concluídas (workers chegam fora de ordem)
                         self.loading_pages += 1;
                         self.loading_total = total_pages;
+                        self.loading_retry = 0;
                         self.catalog_version += 1;
                     }
                 }
-                BgMsg::Done { key, truncated } => {
+                BgMsg::Retrying { key, remaining } => {
+                    if key == self.catalog_key {
+                        self.loading_retry = remaining;
+                    }
+                }
+                BgMsg::PageFailed { key } => {
+                    if key == self.catalog_key {
+                        // página que falhou de vez também conta como
+                        // processada — senão a barra ficaria presa
+                        self.loading_pages += 1;
+                        self.loading_failed += 1;
+                        self.loading_retry = 0;
+                    }
+                }
+                BgMsg::Done {
+                    key,
+                    truncated,
+                    error,
+                } => {
                     if key == self.catalog_key {
                         self.loading_done = true;
                         self.fetch_running = false;
+                        self.fetch_started = None;
                         self.truncated = truncated;
+                        if error.is_some() {
+                            self.loading_total = self.loading_pages.max(1);
+                        } else if self.loading_failed == 0
+                            && self.loading_pages > 0
+                            && self.loading_pages < self.loading_total
+                        {
+                            // site tinha menos páginas com posts que o header
+                            self.loading_total = self.loading_pages;
+                        }
+                        if self.loading_total == 0 {
+                            self.loading_total = self.loading_pages.max(1);
+                        }
+                        self.loading_retry = 0;
+                        self.last_sync = Some(Instant::now());
+                        self.sync_summary = Some(SyncSummary {
+                            at: Instant::now(),
+                            pages: self.loading_pages,
+                            total: self.loading_total,
+                            failed: self.loading_failed,
+                            new_titles: self.loading_new,
+                            truncated,
+                            error,
+                        });
                     }
                 }
             }
@@ -2673,7 +2987,11 @@ impl LauncherApp {
             self.go_page(Page::Home, AnimMode::Pop, None);
         }
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Tipo:").small().color(egui::Color32::GRAY));
+            ui.label(
+                egui::RichText::new("Tipo:")
+                    .size(13.5)
+                    .color(egui::Color32::from_rgb(176, 182, 206)),
+            );
             if ui
                 .selectable_label(self.media_tab == 1, "Filmes")
                 .clicked()
@@ -2950,8 +3268,8 @@ impl LauncherApp {
         // lag ao abrir/redimensionar — imperceptível).
         if show_expand && !row.key.is_empty() {
             if let Some(lr) = self.vt_rects.get(&rid).copied() {
-                let bw = 124.0;
-                let bh = 34.0;
+                let bw = 132.0;
+                let bh = 36.0;
                 let brect = egui::Rect::from_min_size(
                     egui::pos2(lr.max.x - bw, lr.min.y - bh - 5.0),
                     egui::vec2(bw, bh),
@@ -2965,26 +3283,42 @@ impl LauncherApp {
                     let ui = &mut child;
                     let (r2, resp) =
                         ui.allocate_exact_size(brect.size(), egui::Sense::click());
-                    let hov = resp.hovered();
+                    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
                     // fundo = cor viva do gênero da fileira; hover =
                     // matiz análogo (~35° na roda de cores)
                     let (_, gcol) = genre_style(&row.key);
-                    let bg = if hov {
-                        analogous(gcol, 35.0)
-                    } else {
-                        gcol
-                    };
-                    let fg = egui::Color32::from_rgb(16, 14, 18);
+                    let bg = mix_color(gcol, analogous(gcol, 35.0), hov.max(0.0));
+                    let fg = egui::Color32::from_rgb(14, 12, 16);
+                    let rad = egui::CornerRadius::same(18);
                     ui.painter().rect_filled(
+                        r2.translate(egui::vec2(0.0, 3.0)),
+                        rad,
+                        egui::Color32::from_black_alpha(72),
+                    );
+                    ui.painter().rect_filled(r2, rad, bg);
+                    let gloss = egui::Rect::from_min_max(
+                        egui::pos2(r2.min.x + 14.0, r2.min.y + 3.0),
+                        egui::pos2(r2.max.x - 14.0, r2.min.y + 9.0),
+                    );
+                    ui.painter().rect_filled(
+                        gloss,
+                        egui::CornerRadius::same(3),
+                        egui::Color32::from_white_alpha((34.0 + 14.0 * hov) as u8),
+                    );
+                    ui.painter().rect_stroke(
                         r2,
-                        egui::CornerRadius::same(17),
-                        bg,
+                        rad,
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_white_alpha(60),
+                        ),
+                        egui::StrokeKind::Inside,
                     );
                     ui.painter().text(
                         r2.center(),
                         egui::Align2::CENTER_CENTER,
                         "Ver todos ›",
-                        egui::FontId::proportional(14.5),
+                        egui::FontId::proportional(15.0),
                         fg,
                     );
                     if resp.clicked() {
@@ -3167,7 +3501,7 @@ impl LauncherApp {
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_size(
                     egui::pos2(row_left + margin + shift, cards_top),
-                    egui::vec2(avail - margin, w * 1.5 + 46.0),
+                    egui::vec2(avail - margin, w * 1.5 + 52.0),
                 ))
                 .layout(egui::Layout::left_to_right(egui::Align::Min)),
         );
@@ -3198,7 +3532,7 @@ impl LauncherApp {
             }
         }
         let row_h = (child.min_rect().max.y - cards_top)
-            .max(w * 1.5 + 20.0);
+            .max(w * 1.5 + 24.0);
         // avança o cursor do pai só na vertical: o rect tem a mesma
         // faixa x do cursor atual → a expansão de cursor.x do
         // advance_after_rects vira no-op (não vaza o slide)
@@ -3213,7 +3547,7 @@ impl LauncherApp {
         let lx = row_left + margin + (shown as f32 - 1.0) * pitch;
         let last_card = egui::Rect::from_min_size(
             egui::pos2(lx, cards_top),
-            egui::vec2(w, w * 1.5 + 38.0),
+            egui::vec2(w, w * 1.5 + 42.0),
         );
         self.vt_rects.insert(rid.clone(), last_card);
         // setas ‹ › menores flutuando na borda inferior do último
@@ -3224,9 +3558,9 @@ impl LauncherApp {
         let mut fwd = false;
         if has_arrow {
             let (_, gcol) = genre_style(&row.key);
-            let bw = 40.0f32;
-            let bh = 30.0f32;
-            let agap = 5.0f32;
+            let bw = 44.0f32;
+            let bh = 32.0f32;
+            let agap = 6.0f32;
             let total = bw * 2.0 + agap;
             let y = last_card.max.y - bh / 2.0;
             let x0 = last_card.max.x - total;
@@ -3242,22 +3576,51 @@ impl LauncherApp {
                     // o arrasto na seta como scroll da página inteira
                     egui::Sense::click_and_drag(),
                 );
-                let hov = resp.hovered();
+                let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
+                let rad = egui::CornerRadius::same(16);
+                if hov > 0.02 {
+                    paint_radial_glow(
+                        ui.painter(),
+                        r.center(),
+                        26.0,
+                        22.0,
+                        gcol,
+                        (70.0 * hov) as u8,
+                    );
+                }
+                ui.painter().rect_filled(
+                    r.translate(egui::vec2(0.0, 2.0)),
+                    rad,
+                    egui::Color32::from_black_alpha((70.0) as u8),
+                );
                 ui.painter().rect_filled(
                     r,
-                    egui::CornerRadius::same(14),
-                    if hov {
-                        gcol
-                    } else {
-                        egui::Color32::from_black_alpha(200)
-                    },
+                    rad,
+                    mix_color(
+                        egui::Color32::from_rgba_unmultiplied(8, 9, 16, 220),
+                        gcol,
+                        hov,
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    r,
+                    rad,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        mix_color(
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                            egui::Color32::from_white_alpha(90),
+                            hov,
+                        ),
+                    ),
+                    egui::StrokeKind::Inside,
                 );
                 let cc = r.center();
-                let ch_col = if hov {
-                    egui::Color32::from_rgb(16, 14, 18)
-                } else {
-                    egui::Color32::from_gray(190)
-                };
+                let ch_col = mix_color(
+                    egui::Color32::from_gray(226),
+                    egui::Color32::from_rgb(14, 12, 16),
+                    hov,
+                );
                 let (xa, xb) = if dir < 0.0 {
                     (cc.x + 7.0, cc.x - 6.0)
                 } else {
@@ -3266,7 +3629,7 @@ impl LauncherApp {
                 for s in [-1.0f32, 1.0] {
                     ui.painter().line_segment(
                         [egui::pos2(xa, cc.y + s * 10.0), egui::pos2(xb, cc.y)],
-                        egui::Stroke::new(3.2_f32, ch_col),
+                        egui::Stroke::new(3.4_f32, ch_col),
                     );
                 }
                 if resp.clicked() {
@@ -3437,10 +3800,10 @@ impl LauncherApp {
         poster: Option<&str>,
     ) -> Option<egui::Rect> {
         let h = w * 1.5;
-        let total_h = h + 38.0;
+        let total_h = h + 42.0;
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(w, total_h), egui::Sense::click());
-        let r = egui::CornerRadius::same(8);
+        let r = egui::CornerRadius::same(10);
 
         // 0.0 → 1.0 suave enquanto o mouse está em cima
         let hov = ui
@@ -3450,20 +3813,21 @@ impl LauncherApp {
 
         // sombra de elevação: o card "flutua" sobre os vizinhos no hover
         if hov > 0.01 {
-            let sh = rect.expand(hov * 5.0).translate(egui::vec2(0.0, hov * 7.0));
-            for i in 0..3 {
-                let a = (hov * (20.0 - i as f32 * 6.0)) as u8;
+            let sh = rect.expand(hov * 5.0).translate(egui::vec2(0.0, hov * 8.0));
+            for i in 0..4 {
+                let a = (hov * (22.0 - i as f32 * 5.0)) as u8;
                 ui.painter().rect_filled(
                     sh.translate(egui::vec2(0.0, i as f32 * 3.0)),
-                    egui::CornerRadius::same(14),
+                    egui::CornerRadius::same(16),
                     egui::Color32::from_black_alpha(a),
                 );
             }
         }
 
-        // ---- poster com zoom no hover ----
-        let zoom = 1.0 + 0.07 * hov;
-        let poster_center = rect.min + egui::vec2(w / 2.0, h / 2.0);
+        // ---- poster com zoom + leve elevação no hover ----
+        let zoom = 1.0 + 0.06 * hov;
+        let poster_center =
+            rect.min + egui::vec2(w / 2.0, h / 2.0 - 3.0 * hov);
         let poster_size = egui::vec2(w, h) * zoom;
         let poster_rect = egui::Rect::from_center_size(poster_center, poster_size);
         if let Some(p) = poster {
@@ -3486,7 +3850,7 @@ impl LauncherApp {
             // zoom do hover) + shimmer varrendo enquanto baixa
             let ph_rect =
                 egui::Rect::from_min_size(rect.min, egui::vec2(w, h));
-            ui.painter().rect_filled(ph_rect, r, egui::Color32::from_rgb(35, 35, 45));
+            ui.painter().rect_filled(ph_rect, r, egui::Color32::from_rgb(30, 32, 48));
             if loading {
                 // varredura de luz: faixa clara movendo-se da esquerda
                 // pra direita, com fase diferente por card
@@ -3496,7 +3860,7 @@ impl LauncherApp {
                 for i in 0..14 {
                     let x = rect.min.x + i as f32 * (w / 14.0);
                     let d = (x - (rect.min.x + off)).abs();
-                    let a = (46.0 * (1.0 - d / 55.0).max(0.0)) as u8;
+                    let a = (56.0 * (1.0 - d / 55.0).max(0.0)) as u8;
                     if a > 2 {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
@@ -3533,18 +3897,18 @@ impl LauncherApp {
             }
         } else {
             ui.painter()
-                .rect_filled(poster_rect, r, egui::Color32::from_rgb(35, 35, 45));
+                .rect_filled(poster_rect, r, egui::Color32::from_rgb(30, 32, 48));
             ui.painter().text(
                 poster_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 &m.title,
-                egui::FontId::proportional(12.0),
+                egui::FontId::proportional(13.0),
                 egui::Color32::GRAY,
             );
         }
 
         // ---- borda: sutil sempre, accent + glow no hover ----
-        let base_a = (30.0 + 60.0 * hov) as u8;
+        let base_a = (36.0 + 54.0 * hov) as u8;
         ui.painter().rect_stroke(
             poster_rect,
             r,
@@ -3555,11 +3919,20 @@ impl LauncherApp {
             egui::StrokeKind::Inside,
         );
         if hov > 0.02 {
-            // glow externo: 3 anéis expandindo com alpha decaindo —
+            // glow externo: 4 anéis expandindo com alpha decaindo —
             // na cor do gênero da fileira (tint), não sempre accent
-            for i in 0..3 {
+            let halo = poster_rect.expand(4.0);
+            paint_radial_glow(
+                ui.painter(),
+                halo.center(),
+                halo.width() * 0.62,
+                halo.height() * 0.60,
+                tint,
+                (30.0 * hov) as u8,
+            );
+            for i in 0..4 {
                 let grow = 2.0 + i as f32 * 2.5;
-                let a = (36.0 * hov / (i as f32 + 1.0)) as u8;
+                let a = (42.0 * hov / (i as f32 + 1.0)) as u8;
                 ui.painter().rect_stroke(
                     poster_rect.expand(grow),
                     r + egui::CornerRadius::same(3),
@@ -3580,12 +3953,12 @@ impl LauncherApp {
                 poster_rect,
                 r,
                 egui::Stroke::new(
-                    1.6_f32,
+                    1.7_f32,
                     egui::Color32::from_rgba_unmultiplied(
                         tint.r(),
                         tint.g(),
                         tint.b(),
-                        (230.0 * hov) as u8,
+                        (240.0 * hov) as u8,
                     ),
                 ),
                 egui::StrokeKind::Inside,
@@ -3596,30 +3969,43 @@ impl LauncherApp {
         if let Some(rating) = m.imdb {
             // cor por faixa: >=8 verde, >=6 amarelo, <6 vermelho
             let bc = if rating >= 8.0 {
-                egui::Color32::from_rgb(90, 220, 130)
+                egui::Color32::from_rgb(96, 226, 138)
             } else if rating >= 6.0 {
-                egui::Color32::from_rgb(240, 180, 40)
+                egui::Color32::from_rgb(248, 190, 54)
             } else {
-                egui::Color32::from_rgb(230, 90, 90)
+                egui::Color32::from_rgb(240, 98, 98)
             };
             let label = format!("★ {rating:.1}");
             let g = ui.painter().layout_no_wrap(
                 label,
-                egui::FontId::proportional(10.5),
+                egui::FontId::proportional(11.0),
                 bc,
             );
-            let bw = g.size().x + 10.0;
+            let bw = g.size().x + 14.0;
             let brect = egui::Rect::from_min_size(
-                egui::pos2(poster_rect.max.x - bw - 5.0, poster_rect.min.y + 5.0),
-                egui::vec2(bw, 17.0),
+                egui::pos2(poster_rect.max.x - bw - 6.0, poster_rect.min.y + 6.0),
+                egui::vec2(bw, 20.0),
             );
+            let brad = egui::CornerRadius::same(6);
             ui.painter().rect_filled(
                 brect,
-                egui::CornerRadius::same(5),
-                egui::Color32::from_black_alpha(190),
+                brad,
+                egui::Color32::from_black_alpha(208),
+            );
+            ui.painter().rect_stroke(
+                brect,
+                brad,
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(bc.r(), bc.g(), bc.b(), 95),
+                ),
+                egui::StrokeKind::Inside,
             );
             ui.painter().galley(
-                egui::pos2(brect.min.x + 5.0, brect.min.y + 2.5),
+                egui::pos2(
+                    brect.center().x - g.size().x * 0.5,
+                    brect.center().y - g.size().y * 0.5 + 0.5,
+                ),
                 g,
                 bc,
             );
@@ -3627,28 +4013,42 @@ impl LauncherApp {
         if is_recent_date(&m.date) {
             let g = ui.painter().layout_no_wrap(
                 "NOVO".to_string(),
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.5),
                 egui::Color32::WHITE,
             );
-            let bw = g.size().x + 12.0;
+            let bw = g.size().x + 14.0;
             let brect = egui::Rect::from_min_size(
-                egui::pos2(poster_rect.min.x + 5.0, poster_rect.min.y + 5.0),
-                egui::vec2(bw, 17.0),
+                egui::pos2(poster_rect.min.x + 6.0, poster_rect.min.y + 6.0),
+                egui::vec2(bw, 20.0),
             );
-            ui.painter().rect_filled(brect, egui::CornerRadius::same(5), tint);
+            let brad = egui::CornerRadius::same(6);
+            let nbg = mix_color(tint, egui::Color32::from_rgb(10, 10, 16), 0.34);
+            ui.painter().rect_filled(brect, brad, nbg);
+            ui.painter().rect_stroke(
+                brect,
+                brad,
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+                ),
+                egui::StrokeKind::Inside,
+            );
             ui.painter().galley(
-                egui::pos2(brect.min.x + 6.0, brect.min.y + 2.5),
+                egui::pos2(
+                    brect.center().x - g.size().x * 0.5,
+                    brect.center().y - g.size().y * 0.5 + 0.5,
+                ),
                 g,
-                egui::Color32::from_rgb(16, 14, 18),
+                egui::Color32::WHITE,
             );
         }
 
         // ---- título embaixo (sempre visível, clareia no hover) ----
         let title_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x, rect.min.y + h + 3.0),
+            egui::pos2(rect.min.x, rect.min.y + h + 4.0),
             rect.max,
         );
-        let title_a = (215.0 + 40.0 * hov) as u8;
+        let title_a = (232.0 + 23.0 * hov) as u8;
         let title_col =
             egui::Color32::from_rgba_unmultiplied(255, 255, 255, title_a);
         let title_pos = egui::pos2(title_rect.min.x + 2.0, title_rect.min.y);
@@ -3658,14 +4058,14 @@ impl LauncherApp {
                 title_pos,
                 egui::Align2::LEFT_TOP,
                 title_text,
-                egui::FontId::proportional(12.0),
+                egui::FontId::proportional(13.0),
                 title_col,
             );
         } else {
             // trechos que casam com a busca ficam na cor accent
             let galley = ui
                 .painter()
-                .layout_job(hl_layout_job(&title_text, hl, 12.0, title_col, ACCENT));
+                .layout_job(hl_layout_job(&title_text, hl, 13.0, title_col, ACCENT));
             ui.painter()
                 .with_clip_rect(title_rect)
                 .galley(title_pos, galley, title_col);
@@ -3673,10 +4073,13 @@ impl LauncherApp {
 
         // ---- overlay + informações (fade + drift para cima) ----
         if hov > 0.02 {
-            ui.painter().rect_filled(
-                poster_rect,
-                r,
-                egui::Color32::from_black_alpha((190.0 * hov) as u8),
+            // véu em gradiente (mais escuro embaixo) para leitura do texto
+            let scrim = poster_rect.shrink(0.5);
+            paint_vertical_gradient(
+                ui.painter(),
+                scrim,
+                egui::Color32::from_black_alpha((120.0 * hov) as u8),
+                egui::Color32::from_black_alpha((218.0 * hov) as u8),
             );
             let pad = 10.0;
             // o bloco inteiro sobe suavemente enquanto aparece
@@ -3697,8 +4100,8 @@ impl LauncherApp {
 
             // topo: título
             let tgal = ui.painter().layout_no_wrap(
-                truncate(&m.title, 32),
-                egui::FontId::proportional(13.0),
+                truncate(&m.title, 28),
+                egui::FontId::proportional(14.5),
                 fade(egui::Color32::WHITE),
             );
             let ty = inner.min.y + 4.0;
@@ -3710,14 +4113,14 @@ impl LauncherApp {
             // gêneros logo abaixo do título
             let mg_disp = site_display_genres(m);
             if !mg_disp.is_empty() {
-                let gc = fade(egui::Color32::from_gray(200));
+                let gc = fade(egui::Color32::from_gray(210));
                 let g = ui.painter().layout_no_wrap(
-                    truncate(&mg_disp.join(", "), 40),
-                    egui::FontId::proportional(10.0),
+                    truncate(&mg_disp.join(", "), 36),
+                    egui::FontId::proportional(11.5),
                     gc,
                 );
                 ui.painter().galley(
-                    egui::pos2(cx - g.size().x / 2.0, ty + 17.0),
+                    egui::pos2(cx - g.size().x / 2.0, ty + 20.0),
                     g,
                     gc,
                 );
@@ -3728,27 +4131,27 @@ impl LauncherApp {
                 .imdb
                 .map(|r| format!("{r:.1}"))
                 .unwrap_or_else(|| "N/A".into());
-            let ic = fade(egui::Color32::from_rgb(240, 180, 40));
+            let ic = fade(egui::Color32::from_rgb(248, 190, 54));
             let ig = ui.painter().layout_no_wrap(
                 imdb_txt,
-                egui::FontId::proportional(30.0),
+                egui::FontId::proportional(32.0),
                 ic,
             );
             let ig_size = ig.size();
-            let iy = inner.center().y - ig_size.y / 2.0 - 6.0;
+            let iy = inner.center().y - ig_size.y / 2.0 - 8.0;
             ui.painter().galley(
                 egui::pos2(cx - ig_size.x / 2.0, iy),
                 ig,
                 ic,
             );
-            let ilc = fade(egui::Color32::from_gray(180));
+            let ilc = fade(egui::Color32::from_gray(195));
             let il = ui.painter().layout_no_wrap(
                 "IMDb".to_string(),
-                egui::FontId::proportional(9.5),
+                egui::FontId::proportional(11.0),
                 ilc,
             );
             ui.painter().galley(
-                egui::pos2(cx - il.size().x / 2.0, iy + ig_size.y + 1.0),
+                egui::pos2(cx - il.size().x / 2.0, iy + ig_size.y + 2.0),
                 il,
                 ilc,
             );
@@ -3758,7 +4161,7 @@ impl LauncherApp {
             let audio_col = fade(Self::audio_badge_color(m.audio));
             let ag = ui.painter().layout_no_wrap(
                 m.audio.label().to_string(),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 audio_col,
             );
             let ag_size = ag.size();
@@ -3769,24 +4172,24 @@ impl LauncherApp {
                 audio_col,
             );
             if m.official_dub {
-                let oc = fade(egui::Color32::from_rgb(90, 220, 130));
+                let oc = fade(egui::Color32::from_rgb(96, 226, 138));
                 let og = ui.painter().layout_no_wrap(
                     "Oficial".to_string(),
-                    egui::FontId::proportional(9.0),
+                    egui::FontId::proportional(10.5),
                     oc,
                 );
                 ui.painter().galley(
-                    egui::pos2(inner.min.x + 2.0 + ag_size.x + 5.0, ly + 2.0),
+                    egui::pos2(inner.min.x + 2.0 + ag_size.x + 5.0, ly + 1.5),
                     og,
                     oc,
                 );
             }
             // linha da qualidade (acima do áudio)
             if !m.qualities.is_empty() {
-                let qc = fade(egui::Color32::from_gray(225));
+                let qc = fade(egui::Color32::from_gray(232));
                 let qg = ui.painter().layout_no_wrap(
                     m.qualities.join("  "),
-                    egui::FontId::proportional(10.5),
+                    egui::FontId::proportional(11.5),
                     qc,
                 );
                 ly -= qg.size().y + 3.0;
@@ -3811,12 +4214,12 @@ impl LauncherApp {
             if let Some(d) = &m.duration {
                 right_lines.push(d.clone());
             }
-            let rc = fade(egui::Color32::from_gray(200));
+            let rc = fade(egui::Color32::from_gray(208));
             let mut ry = inner.max.y - 4.0;
             for line in right_lines.iter().rev() {
                 let g = ui.painter().layout_no_wrap(
                     line.clone(),
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(11.0),
                     rc,
                 );
                 ry -= g.size().y + 2.0;
@@ -3863,7 +4266,7 @@ impl LauncherApp {
         let spacing = 12.0;
         let col_w = (avail - spacing * (cols as f32 - 1.0)) / cols as f32;
         let poster_w = col_w.min(190.0);
-        let row_h = poster_w * 1.5 + 38.0 + 8.0;
+        let row_h = poster_w * 1.5 + 42.0 + 8.0;
         let total_rows = order.len().div_ceil(cols);
         let mut clicked = None;
 
@@ -3917,81 +4320,451 @@ impl LauncherApp {
         clicked
     }
 
-    fn draw_loading_bar(&self, ui: &mut egui::Ui) {
-        // carregamento concluído → some tudo (só fica erro/aviso)
-        if self.loading_done && self.load_error.is_none() && !self.truncated {
+    /// Feedback global da atualização do catálogo: pílula flutuante
+    /// abaixo da top bar (visível em qualquer página), com fase atual,
+    /// barra animada, páginas processadas e novos títulos captados.
+    /// Permanece alguns segundos após o fim mostrando o resumo/erro.
+    fn draw_sync_feedback(&self, ctx: &egui::Context) {
+        use egui::{pos2, vec2, Align2, Color32 as C, FontId};
+        const SUMMARY_SHOW_SECS: f32 = 8.0;
+        const SUMMARY_FADE_SECS: f32 = 0.8;
+        let summary = self
+            .sync_summary
+            .as_ref()
+            .filter(|s| s.at.elapsed().as_secs_f32() < SUMMARY_SHOW_SECS);
+        let running = self.fetch_running;
+        if !running && summary.is_none() {
             return;
         }
-        ui.horizontal(|ui| {
-            if self.loading_done {
-                if self.truncated {
-                    ui.label(
-                        egui::RichText::new("(resultados limitados pelo servidor — refine os filtros)")
-                            .small()
-                            .color(egui::Color32::YELLOW),
-                    );
-                }
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        let t = ctx.input(|i| i.time) as f32;
+        let (alpha, slide) = if running {
+            let age = self
+                .fetch_started
+                .map(|s| s.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            let k = (age / 0.22).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - k).powi(3);
+            (eased, (1.0 - eased) * -12.0)
+        } else {
+            let s = summary.unwrap();
+            let age = s.at.elapsed().as_secs_f32();
+            let k = (age / 0.2).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - k).powi(3);
+            let fade = ((SUMMARY_SHOW_SECS - age) / SUMMARY_FADE_SECS).clamp(0.0, 1.0);
+            (eased.min(fade), (1.0 - eased) * -10.0)
+        };
+        let a8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+        let col_a = |c: C, a: f32| -> C {
+            C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a8(a))
+        };
+        let mint = C::from_rgb(74, 222, 164);
+        let err_red = C::from_rgb(255, 104, 112);
+        let accent = ACCENT_SOFT;
+        let is_done = !running;
+        let mut is_error = false;
+        if is_done {
+            let s = summary.unwrap();
+            let ok_pages = s.pages.saturating_sub(s.failed);
+            is_error = s.error.is_some() || s.pages == 0 || ok_pages == 0;
+        }
+        let main_col = if !is_done {
+            accent
+        } else if is_error {
+            err_red
+        } else {
+            mint
+        };
+        let card_w = (ctx.screen_rect().width() - 32.0).clamp(340.0, 560.0);
+        let compact = card_w < 470.0;
+        let total = self.loading_total;
+        let frac = if running {
+            if total > 0 {
+                (self.loading_pages as f32 / total as f32).clamp(0.0, 1.0)
             } else {
-                let total = self.loading_total.max(1) as f32;
-                let frac = (self.loading_pages as f32 / total).min(1.0);
-                // largura finita: INFINITY dentro do layout horizontal
-                // quebra o cálculo de tamanho do egui (panic)
-                // barra custom: texto "NN%" dentro dela — preto na parte
-                // já preenchida (vermelho), branco no restante.
-                // largura = 2 cards da home (176px cada)
-                let w = 352.0_f32;
-                let h = 18.0;
+                0.0
+            }
+        } else {
+            1.0
+        };
+        let has_new = if running {
+            self.loading_new > 0
+        } else {
+            summary.map(|s| s.new_titles > 0).unwrap_or(false)
+        };
+        let n_dots = ((t * 2.2) as usize) % 3 + 1;
+        let (title, pct_label, detail_left, detail_right) = if running {
+            if total == 0 {
+                (
+                    format!("Conectando ao site{}", ".".repeat(n_dots)),
+                    "aguarde".to_string(),
+                    if compact {
+                        "Preparando a atualização".to_string()
+                    } else {
+                        "Preparando a atualização do catálogo".to_string()
+                    },
+                    String::new(),
+                )
+            } else {
+                let pct = (frac * 100.0).round() as u32;
+                let left = if self.loading_retry > 0 {
+                    if compact {
+                        format!(
+                            "{}/{} páginas  •  retentando {}",
+                            self.loading_pages, total, self.loading_retry
+                        )
+                    } else {
+                        format!(
+                            "{} de {} páginas  •  reconectando {} que falharam",
+                            self.loading_pages, total, self.loading_retry
+                        )
+                    }
+                } else if compact {
+                    format!("{}/{} páginas verificadas", self.loading_pages, total)
+                } else {
+                    format!(
+                        "{} de {} páginas verificadas",
+                        self.loading_pages, total
+                    )
+                };
+                let right = if self.loading_new > 0 {
+                    if compact {
+                        format!("{} novos títulos", self.loading_new)
+                    } else {
+                        format!("{} novos títulos captados", self.loading_new)
+                    }
+                } else if compact {
+                    "0 novos títulos".to_string()
+                } else {
+                    "0 novos títulos até agora".to_string()
+                };
+                (
+                    "Atualizando catálogo".to_string(),
+                    format!("{}%", pct),
+                    left,
+                    right,
+                )
+            }
+        } else {
+            let s = summary.unwrap();
+            let ok_pages = s.pages.saturating_sub(s.failed);
+            if is_error {
+                let err = s.error.clone().unwrap_or_else(|| {
+                    if s.pages == 0 {
+                        "Nenhuma página foi baixada".into()
+                    } else {
+                        format!("Nenhuma das {} páginas pôde ser baixada", s.pages)
+                    }
+                });
+                let right = if s.failed > 0 {
+                    if compact {
+                        format!("{} páginas com erro", s.failed)
+                    } else {
+                        format!("{} páginas falharam", s.failed)
+                    }
+                } else if compact {
+                    "verifique a conexão".to_string()
+                } else {
+                    "verifique sua conexão".to_string()
+                };
+                (
+                    "Falha ao atualizar o catálogo".to_string(),
+                    "falhou".to_string(),
+                    err,
+                    right,
+                )
+            } else {
+                let left = if s.failed > 0 {
+                    if compact {
+                        format!("{}/{} páginas", ok_pages, s.total)
+                    } else {
+                        format!(
+                            "{} de {} páginas verificadas  •  {} falharam",
+                            ok_pages, s.total, s.failed
+                        )
+                    }
+                } else if s.truncated {
+                    if compact {
+                        format!("{} páginas  •  limite", s.total)
+                    } else {
+                        format!("{} páginas verificadas  •  limite do servidor", s.total)
+                    }
+                } else {
+                    format!("{} páginas verificadas", s.total)
+                };
+                let right = if s.new_titles > 0 {
+                    if compact {
+                        format!("{} títulos novos", s.new_titles)
+                    } else {
+                        format!("{} novos títulos captados", s.new_titles)
+                    }
+                } else if compact {
+                    "Sem novidades".to_string()
+                } else {
+                    "Nenhum título novo encontrado".to_string()
+                };
+                let title = if s.new_titles > 0 {
+                    "Catálogo atualizado".to_string()
+                } else {
+                    "Catálogo já está atualizado".to_string()
+                };
+                (title, "100%".to_string(), left, right)
+            }
+        };
+        let card_h = 86.0_f32;
+        egui::Area::new(egui::Id::new("sync_feedback"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 62.0 + slide))
+            .interactable(false)
+            .show(ctx, |ui| {
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-                let painter = ui.painter();
-                let rounding = egui::CornerRadius::same(9);
-                // fundo escuro + preenchimento vermelho
-                painter.rect_filled(
-                    rect,
-                    rounding,
-                    egui::Color32::from_rgb(38, 38, 50),
+                    ui.allocate_exact_size(vec2(card_w, card_h), egui::Sense::hover());
+                let p = ui.painter();
+                if alpha <= 0.01 {
+                    return;
+                }
+                // halo + sombra
+                paint_radial_glow(
+                    p,
+                    pos2(rect.center().x, rect.min.y + 6.0),
+                    card_w * 0.42,
+                    34.0,
+                    main_col,
+                    (52.0 * alpha) as u8,
                 );
-                let fill_w = rect.width() * frac;
-                if fill_w > 1.0 {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, h)),
-                        rounding,
-                        egui::Color32::from_rgb(229, 9, 20),
+                for (i, a) in [(8.0_f32, 22.0_f32), (5.0, 28.0), (2.0, 36.0)] {
+                    p.rect_filled(
+                        rect.expand(i).translate(vec2(0.0, 4.0)),
+                        egui::CornerRadius::same((16.0 + i) as u8),
+                        C::from_rgba_unmultiplied(0, 0, 0, (a * alpha) as u8),
                     );
                 }
-                // texto duplicado com clip: preto só na área preenchida,
-                // branco só na área vazia — a "virada" segue a barra
-                let label = format!("{}%", (frac * 100.0) as u32);
-                let font = egui::FontId::proportional(11.0);
-                let center = rect.center();
-                let fill_rect = egui::Rect::from_min_size(
-                    rect.min,
-                    egui::vec2(fill_w.max(1.0), h),
+                let rad = egui::CornerRadius::same(16);
+                p.rect_filled(
+                    rect,
+                    rad,
+                    C::from_rgba_unmultiplied(17, 19, 31, (246.0 * alpha) as u8),
                 );
-                painter
-                    .with_clip_rect(fill_rect)
-                    .text(center, egui::Align2::CENTER_CENTER, &label, font.clone(), egui::Color32::BLACK);
-                let rest_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + fill_w, rect.min.y),
-                    rect.max,
+                p.rect_stroke(
+                    rect,
+                    rad,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        col_a(
+                            mix_color(C::from_rgb(58, 62, 88), main_col, 0.38),
+                            0.9 * alpha,
+                        ),
+                    ),
+                    egui::StrokeKind::Inside,
                 );
-                painter
-                    .with_clip_rect(rest_rect)
-                    .text(center, egui::Align2::CENTER_CENTER, &label, font, egui::Color32::WHITE);
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "carregando catálogo… {} / {} páginas",
-                        self.loading_pages, self.loading_total
-                    ))
-                    .size(11.5)
-                    .color(egui::Color32::from_gray(215)),
+                p.rect_stroke(
+                    rect.shrink(1.2),
+                    egui::CornerRadius::same(15),
+                    egui::Stroke::new(
+                        1.0_f32,
+                        C::from_rgba_unmultiplied(255, 255, 255, (7.0 * alpha) as u8),
+                    ),
+                    egui::StrokeKind::Inside,
                 );
-            }
-            if let Some(e) = &self.load_error {
-                ui.label(egui::RichText::new(e).small().color(egui::Color32::LIGHT_RED));
-            }
-        });
+                let pad = 18.0_f32;
+                let left = rect.min.x + pad;
+                let right = rect.max.x - pad;
+                let row1_cy = rect.min.y + 22.0;
+                // ícone de estado
+                let icon_c = pos2(left + 12.0, row1_cy);
+                p.circle_filled(icon_c, 12.0, col_a(main_col, 0.15 * alpha));
+                p.circle_stroke(
+                    icon_c,
+                    12.0,
+                    egui::Stroke::new(1.0_f32, col_a(main_col, 0.45 * alpha)),
+                );
+                if running {
+                    paint_refresh_icon(p, icon_c, 6.2, col_a(main_col, alpha), t * 4.6);
+                } else if is_error {
+                    let st = egui::Stroke::new(2.0_f32, col_a(main_col, alpha));
+                    p.add(egui::Shape::line(
+                        vec![icon_c + vec2(-3.4, -3.4), icon_c + vec2(3.4, 3.4)],
+                        st,
+                    ));
+                    p.add(egui::Shape::line(
+                        vec![icon_c + vec2(-3.4, 3.4), icon_c + vec2(3.4, -3.4)],
+                        st,
+                    ));
+                } else {
+                    p.add(egui::Shape::line(
+                        vec![
+                            icon_c + vec2(-4.2, 0.2),
+                            icon_c + vec2(-1.2, 3.4),
+                            icon_c + vec2(4.6, -3.2),
+                        ],
+                        egui::Stroke::new(2.0_f32, col_a(main_col, alpha)),
+                    ));
+                }
+                // título
+                let title_col = col_a(C::from_rgb(240, 242, 250), alpha);
+                let title_g = p.layout_no_wrap(
+                    title,
+                    FontId::proportional(14.5),
+                    title_col,
+                );
+                p.galley(
+                    pos2(left + 32.0, row1_cy - title_g.size().y * 0.5),
+                    title_g,
+                    title_col,
+                );
+                // percentual/status à direita
+                let small_status = pct_label == "aguarde" || pct_label == "falhou";
+                let pct_col = if small_status {
+                    col_a(C::from_rgb(176, 182, 206), alpha)
+                } else {
+                    col_a(mix_color(main_col, C::WHITE, 0.35), alpha)
+                };
+                let pct_g = p.layout_no_wrap(
+                    pct_label,
+                    FontId::proportional(if small_status { 12.5 } else { 16.0 }),
+                    pct_col,
+                );
+                p.galley(
+                    pos2(right - pct_g.size().x, row1_cy - pct_g.size().y * 0.5),
+                    pct_g,
+                    pct_col,
+                );
+                // trilho + preenchimento
+                let track = egui::Rect::from_min_max(
+                    pos2(left, rect.min.y + 40.0),
+                    pos2(right, rect.min.y + 48.0),
+                );
+                let tr_rad = egui::CornerRadius::same(4);
+                p.rect_filled(track, tr_rad, col_a(C::from_rgb(34, 37, 55), alpha));
+                p.rect_stroke(
+                    track,
+                    tr_rad,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        C::from_rgba_unmultiplied(255, 255, 255, (10.0 * alpha) as u8),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                if running && total == 0 {
+                    // barra indeterminada enquanto o total de páginas
+                    // ainda não chegou (conexão inicial)
+                    let seg_w = (track.width() * 0.30).max(64.0);
+                    let phase = (t * 0.55) % 1.0;
+                    let x = track.min.x - seg_w + (track.width() + seg_w) * phase;
+                    let seg = egui::Rect::from_min_max(
+                        pos2(x.max(track.min.x), track.min.y),
+                        pos2((x + seg_w).min(track.max.x), track.max.y),
+                    );
+                    if seg.width() > 1.0 {
+                        p.with_clip_rect(track).rect_filled(
+                            seg,
+                            tr_rad,
+                            col_a(main_col, 0.95 * alpha),
+                        );
+                    }
+                } else if frac > 0.0 {
+                    let fw = (track.width() * frac).clamp(8.0, track.width());
+                    let fill =
+                        egui::Rect::from_min_size(track.min, vec2(fw, track.height()));
+                    if running {
+                        paint_radial_glow(
+                            p,
+                            pos2(fill.max.x, track.center().y),
+                            16.0,
+                            10.0,
+                            main_col,
+                            (120.0 * alpha) as u8,
+                        );
+                    }
+                    p.rect_filled(fill, tr_rad, col_a(main_col, 0.95 * alpha));
+                    let gloss = egui::Rect::from_min_size(
+                        fill.min + vec2(2.0, 1.2),
+                        vec2((fill.width() - 4.0).max(0.0), 2.0),
+                    );
+                    if gloss.width() > 1.0 {
+                        p.rect_filled(
+                            gloss,
+                            egui::CornerRadius::same(1),
+                            C::from_rgba_unmultiplied(255, 255, 255, (58.0 * alpha) as u8),
+                        );
+                    }
+                    if running && fill.width() > 12.0 {
+                        let sw = (fill.width() * 0.22).clamp(8.0, 42.0);
+                        let travel = fill.width() + sw;
+                        let sx =
+                            fill.min.x - sw + travel * ((t * 0.42 + 0.15) % 1.0);
+                        let sweep = egui::Rect::from_min_max(
+                            pos2(sx.max(fill.min.x + 1.0), fill.min.y + 1.0),
+                            pos2((sx + sw).min(fill.max.x - 1.0), fill.max.y - 1.0),
+                        );
+                        if sweep.width() > 0.5 {
+                            p.with_clip_rect(fill).rect_filled(
+                                sweep,
+                                egui::CornerRadius::same(3),
+                                C::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (46.0 * alpha) as u8,
+                                ),
+                            );
+                        }
+                    }
+                }
+                // linha de detalhes: páginas à esquerda, novos à direita
+                let row3_cy = rect.min.y + 65.0;
+                let detail_col = col_a(C::from_rgb(170, 177, 202), alpha);
+                let right_col = if detail_right.is_empty() {
+                    detail_col
+                } else if has_new && !is_error {
+                    col_a(mix_color(mint, C::WHITE, 0.15), alpha)
+                } else if is_error {
+                    col_a(err_red, 0.95 * alpha)
+                } else {
+                    detail_col
+                };
+                let rg = p.layout_no_wrap(
+                    detail_right,
+                    FontId::proportional(12.2),
+                    right_col,
+                );
+                let right_w = rg.size().x;
+                p.galley(
+                    pos2(right - right_w, row3_cy - rg.size().y * 0.5),
+                    rg,
+                    right_col,
+                );
+                let lg = p.layout_no_wrap(
+                    detail_left,
+                    FontId::proportional(12.2),
+                    detail_col,
+                );
+                let max_left_w = (track.width()
+                    - right_w
+                    - if right_w > 0.5 { 14.0 } else { 0.0 })
+                    .max(0.0);
+                if lg.size().x <= max_left_w {
+                    p.galley(
+                        pos2(left, row3_cy - lg.size().y * 0.5),
+                        lg,
+                        detail_col,
+                    );
+                } else {
+                    let clip = egui::Rect::from_min_max(
+                        pos2(left, rect.min.y),
+                        pos2(left + max_left_w, rect.max.y),
+                    );
+                    p.with_clip_rect(clip).galley(
+                        pos2(left, row3_cy - lg.size().y * 0.5),
+                        lg,
+                        detail_col,
+                    );
+                }
+            });
     }
 
     /// roleta de cartas interativa: posição contínua, drag com mouse,
@@ -4046,7 +4819,7 @@ impl LauncherApp {
         // grupo [carta]+[painel] centralizado (carta um pouco à esquerda)
         let cx = fan_rect.center().x - 110.0;
         let cy = fan_rect.center().y;
-        let cr = egui::CornerRadius::same(12);
+        let cr = egui::CornerRadius::same(14);
 
         // posição relativa de cada carta (wrap para [-n/2, n/2))
         let mut rels: Vec<(usize, f32)> = (0..ni)
@@ -4074,6 +4847,36 @@ impl LauncherApp {
         ui.scope(|ui| {
             ui.set_clip_rect(fan_rect);
 
+            // iluminação de fundo do carrossel: halos coloridos pelo
+            // gênero do título em destaque + brilho azulado de apoio
+            let t_now = ui.input(|i| i.time) as f32;
+            let front_acc = movie_accent(&fm);
+            let pulse = 0.82 + 0.18 * (t_now * 1.35).sin();
+            paint_radial_glow(
+                ui.painter(),
+                egui::pos2(cx + front_rel * slot, cy + 6.0),
+                240.0,
+                165.0,
+                front_acc,
+                (46.0 * pulse) as u8,
+            );
+            paint_radial_glow(
+                ui.painter(),
+                egui::pos2(cx + 230.0, cy + 16.0),
+                250.0,
+                145.0,
+                egui::Color32::from_rgb(86, 74, 214),
+                32,
+            );
+            paint_radial_glow(
+                ui.painter(),
+                egui::pos2(cx - 190.0, cy + 20.0),
+                170.0,
+                120.0,
+                egui::Color32::from_rgb(229, 9, 20),
+                22,
+            );
+
             // ---- cartas do leque (de trás pra frente) ----
             for &(j, rel) in &rels {
                 let ar = rel.abs();
@@ -4092,16 +4895,22 @@ impl LauncherApp {
                 hits.push((j, r));
                 let is_front = j == front_j;
 
+                // sombra projetada (mais forte na carta da frente)
+                ui.painter().rect_filled(
+                    r.translate(egui::vec2(0.0, 9.0 + 4.0 * fa)).expand(2.0),
+                    egui::CornerRadius::same(18),
+                    egui::Color32::from_black_alpha((34.0 + 56.0 * fa) as u8),
+                );
                 ui.painter()
-                    .rect_filled(r, cr, egui::Color32::from_rgb(18, 18, 28));
+                    .rect_filled(r, cr, egui::Color32::from_rgb(22, 24, 38));
                 if let Some(p) = poster_res.resolve(m) {
                     let url = p.replace("/w500/", "/w342/");
-                    let irect = r.shrink(6.0);
+                    let irect = r.shrink(5.0);
                     ui.put(
                         irect,
                         egui::Image::new(url.as_str())
                             .fit_to_exact_size(irect.size())
-                            .corner_radius(egui::CornerRadius::same(9)),
+                            .corner_radius(egui::CornerRadius::same(11)),
                     );
                 }
                 // escurece com a distância do centro
@@ -4111,35 +4920,52 @@ impl LauncherApp {
 
                 // detalhes só na carta da frente (fade com frontness)
                 if is_front && fa > 0.02 {
+                    // véu em gradiente no rodapé da carta
                     let strip = egui::Rect::from_min_max(
-                        egui::pos2(r.min.x + cw * 0.03, r.max.y - ch * 0.165),
+                        egui::pos2(r.min.x + cw * 0.03, r.max.y - ch * 0.17),
                         egui::pos2(r.max.x - cw * 0.03, r.max.y - ch * 0.022),
                     );
                     ui.painter().rect_filled(
                         strip,
-                        egui::CornerRadius::same(8),
-                        egui::Color32::from_black_alpha((190.0 * fa) as u8),
+                        egui::CornerRadius::same(10),
+                        egui::Color32::from_black_alpha((208.0 * fa) as u8),
+                    );
+                    ui.painter().rect_stroke(
+                        strip,
+                        egui::CornerRadius::same(10),
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_white_alpha((34.0 * fa) as u8),
+                        ),
+                        egui::StrokeKind::Inside,
                     );
                     let tg = ui.painter().layout_no_wrap(
                         m.title.clone(),
-                        egui::FontId::proportional(12.5),
+                        egui::FontId::proportional(13.5),
                         egui::Color32::WHITE,
                     );
                     let tpos = egui::pos2(
-                        strip.min.x + 8.0,
+                        strip.min.x + 9.0,
                         strip.center().y - tg.size().y / 2.0,
                     );
                     ui.painter()
                         .with_clip_rect(strip)
                         .galley(tpos, tg, egui::Color32::WHITE);
-                    // tag DESTAQUE
+                    // tag DESTAQUE com gradiente accent e estrela
+                    let tag_txt = "★ DESTAQUE";
+                    let tg_tag = ui.painter().layout_no_wrap(
+                        tag_txt.to_string(),
+                        egui::FontId::proportional(10.5),
+                        egui::Color32::WHITE,
+                    );
+                    let tag_w = (tg_tag.size().x + 18.0).min(cw * 0.52);
                     let tag_rect = egui::Rect::from_min_size(
                         r.min + egui::vec2(cw * 0.05, ch * 0.035),
-                        egui::vec2(cw * 0.40, ch * 0.06),
+                        egui::vec2(tag_w, 21.0),
                     );
                     ui.painter().rect_filled(
                         tag_rect,
-                        egui::CornerRadius::same(5),
+                        egui::CornerRadius::same(7),
                         egui::Color32::from_rgba_unmultiplied(
                             229,
                             9,
@@ -4147,11 +4973,26 @@ impl LauncherApp {
                             (255.0 * fa) as u8,
                         ),
                     );
-                    ui.painter().text(
-                        tag_rect.min + egui::vec2(6.0, 4.0),
-                        egui::Align2::LEFT_TOP,
-                        "★ DESTAQUE",
-                        egui::FontId::proportional(9.5),
+                    ui.painter().rect_stroke(
+                        tag_rect,
+                        egui::CornerRadius::same(7),
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (70.0 * fa) as u8,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            tag_rect.center().x - tg_tag.size().x * 0.5,
+                            tag_rect.center().y - tg_tag.size().y * 0.5 + 0.5,
+                        ),
+                        tg_tag,
                         egui::Color32::from_rgba_unmultiplied(
                             255,
                             255,
@@ -4159,17 +5000,31 @@ impl LauncherApp {
                             (255.0 * fa) as u8,
                         ),
                     );
-                    // borda accent
+                    // glow + borda accent
+                    ui.painter().rect_stroke(
+                        r.expand(3.0),
+                        egui::CornerRadius::same(17),
+                        egui::Stroke::new(
+                            2.4_f32,
+                            egui::Color32::from_rgba_unmultiplied(
+                                255,
+                                46,
+                                60,
+                                (46.0 * fa) as u8,
+                            ),
+                        ),
+                        egui::StrokeKind::Outside,
+                    );
                     ui.painter().rect_stroke(
                         r,
                         cr,
                         egui::Stroke::new(
-                            1.5_f32,
+                            2.0_f32,
                             egui::Color32::from_rgba_unmultiplied(
-                                229,
-                                9,
-                                20,
-                                (160.0 * fa) as u8,
+                                255,
+                                72,
+                                84,
+                                (225.0 * fa) as u8,
                             ),
                         ),
                         egui::StrokeKind::Inside,
@@ -4180,7 +5035,7 @@ impl LauncherApp {
                         cr,
                         egui::Stroke::new(
                             1.0_f32,
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 25),
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                         ),
                         egui::StrokeKind::Inside,
                     );
@@ -4204,29 +5059,75 @@ impl LauncherApp {
                     egui::pos2(px, cy - ph / 2.0),
                     egui::vec2(pw, ph),
                 );
+                let pa = (70.0 + 165.0 * p) as u8;
+                // sombra projetada + halo suave na cor do filme
                 ui.painter().rect_filled(
+                    prect.translate(egui::vec2(0.0, 8.0)).expand(4.0),
+                    egui::CornerRadius::same(18),
+                    egui::Color32::from_black_alpha((70.0 * p) as u8),
+                );
+                paint_radial_glow(
+                    ui.painter(),
+                    prect.center(),
+                    pw * 0.62,
+                    ph * 0.58,
+                    front_acc,
+                    (26.0 * p) as u8,
+                );
+                // vidro escuro em gradiente vertical
+                let pr = egui::CornerRadius::same(16);
+                paint_vertical_gradient(
+                    ui.painter(),
                     prect,
-                    cr,
-                    egui::Color32::from_rgba_unmultiplied(
-                        16,
-                        16,
-                        26,
-                        (70.0 + 160.0 * p) as u8,
-                    ),
+                    egui::Color32::from_rgba_unmultiplied(28, 30, 48, pa),
+                    egui::Color32::from_rgba_unmultiplied(12, 13, 22, pa),
                 );
                 ui.painter().rect_stroke(
                     prect,
-                    cr,
+                    pr,
                     egui::Stroke::new(
-                        1.0_f32,
+                        1.2_f32,
                         egui::Color32::from_rgba_unmultiplied(
                             255,
                             255,
                             255,
-                            (40.0 * p) as u8,
+                            (46.0 * p) as u8,
                         ),
                     ),
                     egui::StrokeKind::Inside,
+                );
+                // fio de luz superior
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(prect.min.x + 14.0, prect.min.y + 1.0),
+                        egui::pos2(prect.max.x - 14.0, prect.min.y + 1.0),
+                    ],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_white_alpha((70.0 * p) as u8),
+                    ),
+                );
+                // liseré accent à esquerda do painel
+                paint_radial_glow(
+                    ui.painter(),
+                    egui::pos2(prect.min.x + 1.0, prect.center().y),
+                    9.0,
+                    ph * 0.38,
+                    front_acc,
+                    (90.0 * p) as u8,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(prect.min.x, prect.min.y + 12.0),
+                        egui::vec2(3.0, ph - 24.0),
+                    ),
+                    egui::CornerRadius::same(2),
+                    egui::Color32::from_rgba_unmultiplied(
+                        front_acc.r(),
+                        front_acc.g(),
+                        front_acc.b(),
+                        (220.0 * p) as u8,
+                    ),
                 );
                 let builder = egui::UiBuilder::new().max_rect(prect);
                 ui.allocate_new_ui(builder, |ui2| {
@@ -4310,33 +5211,14 @@ impl LauncherApp {
                                             .color(egui::Color32::from_gray(190)),
                                     );
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Ver detalhes")
-                                                    .size(12.5)
-                                                    .color(egui::Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .min_size(egui::vec2(0.0, 30.0)),
-                                        )
-                                        .clicked()
-                                    {
+                                    if mini_action_button(ui, "Ver detalhes", false) {
                                         detail_idx = Some(front_j);
                                     }
                                     if fm.magnet.is_some()
-                                        && ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("⬇ Baixar")
-                                                        .size(12.5)
-                                                        .color(egui::Color32::WHITE),
-                                                )
-                                                .min_size(egui::vec2(0.0, 30.0)),
-                                            )
-                                            .clicked()
+                                        && mini_action_button(ui, "⬇ Baixar", true)
                                     {
                                         dl_idx = Some(front_j);
                                     }
@@ -4348,26 +5230,43 @@ impl LauncherApp {
             }
         });
 
-        // linha do timer: trilha escura + preenchimento vermelho
+        // linha do timer: trilha escura + preenchimento vermelho com glow
         let prog = (self.hero_dt / FAN_PERIOD).clamp(0.0, 1.0);
-        let bar_y = fan_rect.max.y - 8.0;
+        let bar_y = fan_rect.max.y - 9.0;
         let track = egui::Rect::from_min_size(
             egui::pos2(fan_rect.min.x + 10.0, bar_y),
-            egui::vec2(fan_rect.width() - 20.0, 3.0),
+            egui::vec2(fan_rect.width() - 20.0, 4.0),
         );
         ui.painter().rect_filled(
             track,
             egui::CornerRadius::same(2),
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
         );
         if prog > 0.0 {
+            let fill = egui::Rect::from_min_size(
+                track.min,
+                egui::vec2(track.width() * prog, 4.0),
+            );
+            paint_radial_glow(
+                ui.painter(),
+                fill.center(),
+                fill.width() * 0.55 + 18.0,
+                9.0,
+                ACCENT_SOFT,
+                48,
+            );
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    track.min,
-                    egui::vec2(track.width() * prog, 3.0),
-                ),
+                fill,
                 egui::CornerRadius::same(2),
                 ACCENT,
+            );
+            // ponta luminosa do timer
+            let tip = egui::pos2(fill.max.x, fill.center().y);
+            paint_radial_glow(ui.painter(), tip, 14.0, 9.0, ACCENT_SOFT, 120);
+            ui.painter().circle_filled(
+                tip,
+                2.6,
+                egui::Color32::from_rgb(255, 214, 218),
             );
         }
 
@@ -4602,9 +5501,9 @@ impl LauncherApp {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new("Tipo")
-                .default_open(true)
+            ui.spacing_mut().item_spacing.y = 7.0;
+            ui.add_space(2.0);
+            filter_header("Tipo")
                 .show(ui, |ui| {
                     let (ab, af) = chip_colors(egui::Color32::from_rgb(229, 9, 20));
                     ui.horizontal_wrapped(|ui| {
@@ -4623,8 +5522,7 @@ impl LauncherApp {
                     });
                 });
 
-            egui::CollapsingHeader::new("Gênero")
-                .default_open(true)
+            filter_header("Gênero")
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for g in KNOWN_GENRES {
@@ -4650,8 +5548,7 @@ impl LauncherApp {
                     });
                 });
 
-            egui::CollapsingHeader::new("Ano de lançamento")
-                .default_open(true)
+            filter_header("Ano de lançamento")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("de");
@@ -4677,8 +5574,7 @@ impl LauncherApp {
                     }
                 });
 
-            egui::CollapsingHeader::new("Nota IMDb mínima")
-                .default_open(true)
+            filter_header("Nota IMDb mínima")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let mut v = self.pending_filters.imdb_min;
@@ -4692,8 +5588,7 @@ impl LauncherApp {
                     });
                 });
 
-            egui::CollapsingHeader::new("Qualidade")
-                .default_open(true)
+            filter_header("Qualidade")
                 .show(ui, |ui| {
                     const QS: &[&str] = &[
                         "1080p", "720p", "4K", "480p", "CAMRip", "WEB-DL", "WEBRip", "BluRay",
@@ -4722,8 +5617,7 @@ impl LauncherApp {
                     });
                 });
 
-            egui::CollapsingHeader::new("Áudio")
-                .default_open(true)
+            filter_header("Áudio")
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for a in
@@ -4749,8 +5643,7 @@ impl LauncherApp {
                     });
                 });
 
-            egui::CollapsingHeader::new("Ordenar")
-                .default_open(true)
+            filter_header("Ordenar")
                 .show(ui, |ui| {
                     let (sb, sf) =
                         chip_colors(egui::Color32::from_rgb(200, 205, 220));
@@ -4863,11 +5756,11 @@ impl LauncherApp {
             Page::Downloads | Page::Downloaded => {
                 match self.page {
                     Page::Downloaded => {
-                        ui.heading("Títulos baixados");
+                        page_heading(ui, "Títulos baixados");
                         self.downloaded_page(ui);
                     }
                     _ => {
-                        ui.heading("Downloads em andamento");
+                        page_heading(ui, "Downloads em andamento");
                         self.downloads_page(ui);
                     }
                 }
@@ -4908,11 +5801,11 @@ impl LauncherApp {
                     let empty_check = order.is_empty();
 
                     match self.page {
-                        Page::Home => { ui.heading("Lançamentos recentes"); }
-                        Page::Explore => { ui.heading("Explorar"); }
+                        Page::Home => { page_heading(ui, "Lançamentos recentes"); }
+                        Page::Explore => { page_heading(ui, "Explorar"); }
                         Page::Favorites => {
                             ui.horizontal(|ui| {
-                                ui.heading("Favoritos");
+                                page_heading(ui, "Favoritos");
                                 ui.add_space(12.0);
                                 if ui.button("⬇ Exportar").clicked() {
                                     if let Some(path) =
@@ -4981,7 +5874,6 @@ impl LauncherApp {
                         }
                         _ => {}
                     }
-                    self.draw_loading_bar(ui);
                     // roleta de cartas: frente = destaque, resto em leque atrás
                     if matches!(self.page, Page::Home) && !order.is_empty() {
                         // pool de destaques = primeiros 10 títulos
@@ -5017,10 +5909,11 @@ impl LauncherApp {
                     } else if matches!(self.page, Page::Home) {
                         // Home: fileiras por gênero — scroll próprio abaixo da roleta
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(
                                 egui::RichText::new("Tipo:")
-                                    .small()
-                                    .color(egui::Color32::GRAY),
+                                    .size(13.5)
+                                    .color(egui::Color32::from_rgb(176, 182, 206)),
                             );
                             if ui
                                 .selectable_label(self.media_tab == 1, "Filmes")
@@ -5037,8 +5930,8 @@ impl LauncherApp {
                             ui.add_space(14.0);
                             ui.label(
                                 egui::RichText::new("Filtro:")
-                                    .small()
-                                    .color(egui::Color32::GRAY),
+                                    .size(13.5)
+                                    .color(egui::Color32::from_rgb(176, 182, 206)),
                             );
                             for (chip, label) in [
                                 (0u8, "Todos"),
@@ -8468,49 +9361,74 @@ fn paint_genre_icon(
     }
 }
 
-/// Pill de gênero: fundo colorido + ícone + nome em destaque.
+/// Pill de gênero: pílula colorida com gradiente suave, brilho interno,
+/// sombra e glow na cor do gênero no hover.
 fn genre_pill(ui: &mut egui::Ui, key: &str, text: &str) -> egui::Response {
     let (bg, fg) = genre_style(key);
-    let g = ui.painter().layout_no_wrap(
-        text.to_string(),
-        egui::FontId::proportional(18.0),
-        fg,
-    );
-    let iw = 24.0;
-    let size = egui::vec2(g.size().x + iw + 32.0, 40.0);
+    let font = egui::FontId::proportional(18.5);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font.clone(), fg);
+    let iw = 25.0;
+    let h = 42.0;
+    let size = egui::vec2(g.size().x + iw + 36.0, h);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(20), bg);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(20),
-        egui::Stroke::new(1.2_f32, fg.gamma_multiply(0.45)),
-        egui::StrokeKind::Inside,
+    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
+    let rad = egui::CornerRadius::same(21);
+    // sombra e halo colorido
+    ui.painter().rect_filled(
+        rect.translate(egui::vec2(0.0, 3.0)),
+        rad,
+        egui::Color32::from_black_alpha(70),
     );
-    if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(20),
-            egui::Color32::from_white_alpha(22),
+    if hov > 0.02 {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(23),
+            egui::Stroke::new(
+                2.6_f32,
+                egui::Color32::from_rgba_unmultiplied(
+                    fg.r(),
+                    fg.g(),
+                    fg.b(),
+                    (52.0 * hov) as u8,
+                ),
+            ),
+            egui::StrokeKind::Outside,
         );
     }
+    // base + faixa de brilho superior (sensação de gradiente/vidro)
+    ui.painter().rect_filled(rect, rad, bg);
+    let gloss = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 16.0, rect.min.y + 3.0),
+        egui::pos2(rect.max.x - 16.0, rect.min.y + 9.0),
+    );
+    ui.painter().rect_filled(
+        gloss,
+        egui::CornerRadius::same(3),
+        egui::Color32::from_white_alpha((12.0 + 12.0 * hov) as u8),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        rad,
+        egui::Stroke::new(1.2_f32, fg.gamma_multiply(0.55 + 0.25 * hov)),
+        egui::StrokeKind::Inside,
+    );
     paint_genre_icon(
         ui.painter(),
         key,
         egui::Rect::from_center_size(
-            rect.min + egui::vec2(13.0 + iw / 2.0, 20.0),
+            rect.min + egui::vec2(15.0 + iw / 2.0, h / 2.0),
             egui::vec2(iw, iw),
         ),
         fg,
     );
-    ui.painter().galley(
-        egui::pos2(
-            rect.min.x + 12.0 + iw + 6.0,
-            rect.center().y - g.size().y / 2.0,
-        ),
-        g,
-        fg,
+    let tpos = egui::pos2(
+        rect.min.x + 14.0 + iw + 7.0,
+        rect.center().y - g.size().y / 2.0 + 1.0,
     );
+    ui.painter().galley(tpos, g, mix_color(fg, egui::Color32::WHITE, 0.15 + 0.15 * hov));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 
@@ -8531,26 +9449,34 @@ fn genre_label(key: &str) -> String {
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
-    ui.colored_label(egui::Color32::WHITE, "");
     let g = ui.painter().layout_no_wrap(
         text.to_string(),
-        egui::FontId::proportional(10.0),
+        egui::FontId::proportional(11.0),
         egui::Color32::WHITE,
     );
-    let size = g.size() + egui::vec2(10.0, 4.0);
+    let size = g.size() + egui::vec2(15.0, 7.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(3), bg);
-    ui.painter().galley(rect.min + egui::vec2(5.0, 2.0), g, egui::Color32::WHITE);
+    let rad = egui::CornerRadius::same(5);
+    ui.painter().rect_filled(rect, rad, bg);
+    ui.painter().rect_stroke(
+        rect,
+        rad,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(30)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5 + 0.5),
+        g,
+        egui::Color32::WHITE,
+    );
 }
 
 fn badge_colored(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
     badge(ui, text, bg);
 }
 
-/// Botão de download grande, largura total, texto centralizado,
-/// com hover que ganha borda accent.
 /// chip/pill de filtro estilo streaming: selecionado usa as cores de
-/// destaque (gênero/áudio), não selecionado é neutro escuro.
+/// destaque (gênero/áudio) com glow sutil; não selecionado é neutro escuro.
 /// Retorna `clicked`.
 fn filter_chip(
     ui: &mut egui::Ui,
@@ -8560,40 +9486,57 @@ fn filter_chip(
     accent_fg: egui::Color32,
 ) -> bool {
     use egui::Color32 as C;
-    let font = egui::FontId::proportional(13.0);
+    let font = egui::FontId::proportional(13.5);
     let g = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, C::WHITE);
-    let h = 32.0f32;
-    let w = g.size().x + 32.0;
+    let h = 34.0f32;
+    let w = g.size().x + 30.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    let hovered = resp.hovered();
+    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
+    let rad = egui::CornerRadius::same(17);
     let (bg, fg, border) = if selected {
-        (accent_bg, accent_fg, accent_fg)
-    } else if hovered {
         (
-            C::from_rgb(48, 48, 64),
-            C::from_rgb(235, 235, 245),
-            C::from_rgb(110, 110, 140),
+            mix_color(accent_bg, C::WHITE, 0.05 * hov),
+            mix_color(accent_fg, C::WHITE, 0.18 + 0.10 * hov),
+            mix_color(accent_fg, C::WHITE, 0.10 + 0.18 * hov),
         )
     } else {
         (
-            C::from_rgb(30, 30, 42),
-            C::from_gray(185),
-            C::from_rgb(58, 58, 76),
+            mix_color(C::from_rgb(25, 27, 42), C::from_rgb(42, 46, 68), hov),
+            mix_color(C::from_rgb(196, 201, 222), C::WHITE, hov),
+            mix_color(C::from_rgb(52, 56, 82), C::from_rgb(98, 106, 148), hov),
         )
     };
-    let rad = egui::CornerRadius::same(16);
+    if selected {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(19),
+            egui::Stroke::new(
+                2.2_f32,
+                C::from_rgba_unmultiplied(
+                    accent_fg.r(),
+                    accent_fg.g(),
+                    accent_fg.b(),
+                    (34.0 + 16.0 * hov) as u8,
+                ),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
     ui.painter().rect_filled(rect, rad, bg);
     ui.painter().rect_stroke(
         rect,
         rad,
-        egui::Stroke::new(if selected { 1.5_f32 } else { 1.2 }, border),
+        egui::Stroke::new(if selected { 1.4_f32 } else { 1.1 }, border),
         egui::StrokeKind::Inside,
     );
-    ui.painter()
-        .galley(rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0), g, fg);
-    if hovered {
+    ui.painter().galley(
+        rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0),
+        g,
+        fg,
+    );
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
@@ -8602,49 +9545,52 @@ fn filter_chip(
 /// cores de chip a partir de uma cor de destaque: bg = accent sobre
 /// fundo escuro, fg = accent clareado
 fn chip_colors(accent: egui::Color32) -> (egui::Color32, egui::Color32) {
-    let bg = mix_color(accent, egui::Color32::from_rgb(14, 14, 20), 0.8);
-    let fg = mix_color(accent, egui::Color32::WHITE, 0.3);
+    let bg = mix_color(accent, egui::Color32::from_rgb(14, 15, 24), 0.70);
+    let fg = mix_color(accent, egui::Color32::WHITE, 0.42);
     (bg, fg)
 }
 
 /// pill de ação ghost (sem preenchimento forte) — "Limpar", "↻ Atualizar"
 fn ghost_pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
     use egui::Color32 as C;
-    let font = egui::FontId::proportional(13.0);
+    let font = egui::FontId::proportional(13.5);
     let g = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, C::WHITE);
-    let h = 36.0f32;
-    let w = g.size().x + 32.0;
+    let h = 38.0f32;
+    let w = g.size().x + 36.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    let hovered = resp.hovered();
-    let bg = if hovered {
-        C::from_rgb(52, 52, 68)
-    } else {
-        C::from_rgb(34, 34, 46)
-    };
-    let rad = egui::CornerRadius::same(18);
+    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
+    let bg = mix_color(C::from_rgb(28, 30, 46), C::from_rgb(50, 54, 78), hov);
+    let rad = egui::CornerRadius::same(19);
+    if hov > 0.02 {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(21),
+            egui::Stroke::new(
+                2.0_f32,
+                C::from_rgba_unmultiplied(255, 255, 255, (16.0 * hov) as u8),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
     ui.painter().rect_filled(rect, rad, bg);
     ui.painter().rect_stroke(
         rect,
         rad,
         egui::Stroke::new(
-            1.2_f32,
-            if hovered {
-                C::from_rgb(130, 130, 160)
-            } else {
-                C::from_rgb(70, 70, 92)
-            },
+            1.1_f32,
+            mix_color(C::from_rgb(60, 64, 92), C::from_rgb(124, 132, 176), hov),
         ),
         egui::StrokeKind::Inside,
     );
-    let fg = if hovered {
-        C::WHITE
-    } else {
-        C::from_gray(200)
-    };
-    ui.painter().galley(rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0), g, fg);
-    if hovered {
+    let fg = mix_color(C::from_rgb(206, 210, 228), C::WHITE, hov);
+    ui.painter().galley(
+        rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0),
+        g,
+        fg,
+    );
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -8654,37 +9600,145 @@ fn ghost_pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
 fn accent_pill(ui: &mut egui::Ui, text: &str) -> egui::Response {
     use egui::Color32 as C;
     let w = ui.available_width();
-    let h = 44.0;
+    let h = 46.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    let hovered = resp.hovered();
+    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
     let accent = C::from_rgb(229, 9, 20);
-    let bg = if hovered {
-        C::from_rgb(245, 30, 45)
-    } else {
-        accent
-    };
-    let rad = egui::CornerRadius::same(22);
+    let bg = mix_color(accent, C::from_rgb(252, 42, 58), hov);
+    let rad = egui::CornerRadius::same(23);
+    // sombra + glow externo
+    ui.painter().rect_filled(
+        rect.translate(egui::vec2(0.0, 4.0)),
+        rad,
+        C::from_black_alpha(80),
+    );
+    ui.painter().rect_stroke(
+        rect.expand(3.0),
+        egui::CornerRadius::same(26),
+        egui::Stroke::new(
+            3.5_f32,
+            accent.gamma_multiply(0.28 + 0.22 * hov),
+        ),
+        egui::StrokeKind::Outside,
+    );
     ui.painter().rect_filled(rect, rad, bg);
-    // glow externo sutil no hover
-    if hovered {
-        ui.painter().rect_stroke(
-            rect,
-            rad,
-            egui::Stroke::new(3.5_f32, accent.gamma_multiply(0.45)),
-            egui::StrokeKind::Outside,
-        );
-    }
+    // brilho superior
+    let gloss = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 18.0, rect.min.y + 3.0),
+        egui::pos2(rect.max.x - 18.0, rect.min.y + 11.0),
+    );
+    ui.painter().rect_filled(
+        gloss,
+        egui::CornerRadius::same(4),
+        C::from_white_alpha((26.0 + 14.0 * hov) as u8),
+    );
     let g = ui.painter().layout_no_wrap(
         text.to_string(),
-        egui::FontId::proportional(15.0),
+        egui::FontId::proportional(16.0),
         C::WHITE,
     );
-    ui.painter()
-        .galley(rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0), g, C::WHITE);
-    if hovered {
+    ui.painter().galley(
+        rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0),
+        g,
+        C::WHITE,
+    );
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// botão de ação compacto em pílula (painel do carrossel, etc.)
+fn mini_action_button(ui: &mut egui::Ui, text: &str, primary: bool) -> bool {
+    let font = egui::FontId::proportional(13.0);
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
+    let h = 32.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(g.size().x + 28.0, h),
+        egui::Sense::click(),
+    );
+    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
+    let rad = egui::CornerRadius::same(16);
+    let (bg, border) = if primary {
+        (
+            mix_color(
+                egui::Color32::from_rgb(229, 9, 20),
+                egui::Color32::from_rgb(252, 40, 56),
+                hov,
+            ),
+            egui::Color32::from_rgba_unmultiplied(255, 130, 140, (140.0 + 80.0 * hov) as u8),
+        )
+    } else {
+        (
+            mix_color(
+                egui::Color32::from_rgb(34, 37, 54),
+                egui::Color32::from_rgb(56, 61, 88),
+                hov,
+            ),
+            mix_color(
+                egui::Color32::from_rgb(64, 69, 98),
+                egui::Color32::from_rgb(122, 130, 172),
+                hov,
+            ),
+        )
+    };
+    if primary {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(18),
+            egui::Stroke::new(
+                2.5_f32,
+                egui::Color32::from_rgba_unmultiplied(229, 9, 20, (30.0 + 30.0 * hov) as u8),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
+    ui.painter().rect_filled(rect, rad, bg);
+    ui.painter().rect_stroke(
+        rect,
+        rad,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        rect.center() - g.size() * 0.5 + egui::vec2(0.0, 1.0),
+        g,
+        egui::Color32::WHITE,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// cabeçalho de seção da sidebar de filtros
+fn filter_header(title: &str) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(
+        egui::RichText::new(title)
+            .size(13.0)
+            .strong()
+            .color(egui::Color32::from_rgb(226, 230, 244)),
+    )
+    .default_open(true)
+}
+
+/// título de página com barrinha accent e brilho lateral
+fn page_heading(ui: &mut egui::Ui, title: &str) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 24.0), egui::Sense::hover());
+        paint_radial_glow(ui.painter(), r.center(), 14.0, 18.0, ACCENT_SOFT, 60);
+        ui.painter()
+            .rect_filled(r, egui::CornerRadius::same(2), ACCENT);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(title)
+                .size(23.0)
+                .strong()
+                .color(egui::Color32::from_rgb(242, 244, 252)),
+        );
+    });
 }
 
 /// largura que `dl_button` vai ocupar pro mesmo texto (mesma métrica
@@ -8984,65 +10038,331 @@ fn paint_icon(p: &egui::Painter, kind: Icon, rect: egui::Rect, color: egui::Colo
     }
 }
 
-/// Aba da sidebar: ícone + texto branco sobre fundo escuro; selecionada
-/// fica com fundo accent e texto preto.
+/// Aba da top bar: pill com ícone + texto; selecionada usa gradiente accent
+/// com brilho externo, inativas ficam em azul-ardósia com hover suave.
 fn tab_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+    tab_button_ex(ui, icon, label, selected, true)
+}
+
+/// variante responsiva: `show_label = false` vira pílula só com ícone
+/// (usada em janelas estreitas pra liberar o centro da top bar).
+fn tab_button_ex(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    show_label: bool,
+) -> egui::Response {
     // mede o texto primeiro para dimensionar o botão (funciona em layouts
     // horizontais, onde available_width() seria o resto da linha inteira)
-    let icon_w = 18.0_f32;
+    let icon_w = 17.0_f32;
     let gap = 8.0_f32;
+    let font = egui::FontId::proportional(13.5);
     let probe = ui.painter().layout_no_wrap(
+        label.to_string(),
+        font.clone(),
+        egui::Color32::WHITE,
+    );
+    let size = if show_label {
+        egui::vec2(probe.size().x + icon_w + gap + 28.0, 34.0)
+    } else {
+        egui::vec2(38.0, 34.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hov = ui.ctx().animate_bool(resp.id.with("hov"), resp.hovered());
+    let rad = egui::CornerRadius::same(17);
+    let (bg, fg, border) = if selected {
+        (
+            mix_color(
+                egui::Color32::from_rgb(229, 9, 20),
+                egui::Color32::from_rgb(255, 44, 58),
+                hov * 0.7,
+            ),
+            egui::Color32::WHITE,
+            egui::Color32::from_rgba_unmultiplied(255, 130, 140, 130),
+        )
+    } else {
+        (
+            mix_color(
+                egui::Color32::from_rgb(24, 26, 40),
+                egui::Color32::from_rgb(43, 47, 70),
+                hov,
+            ),
+            mix_color(
+                egui::Color32::from_rgb(200, 204, 224),
+                egui::Color32::WHITE,
+                hov,
+            ),
+            mix_color(
+                egui::Color32::from_rgb(46, 50, 74),
+                egui::Color32::from_rgb(96, 103, 144),
+                hov,
+            ),
+        )
+    };
+    if selected {
+        // sombra + glow vermelho difuso
+        ui.painter().rect_filled(
+            rect.translate(egui::vec2(0.0, 3.0)),
+            rad,
+            egui::Color32::from_black_alpha(75),
+        );
+        ui.painter().rect_stroke(
+            rect.expand(2.5),
+            egui::CornerRadius::same(20),
+            egui::Stroke::new(
+                3.0_f32,
+                egui::Color32::from_rgba_unmultiplied(255, 36, 48, (38.0 + 20.0 * hov) as u8),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
+    ui.painter().rect_filled(rect, rad, bg);
+    // brilho superior sutil (efeito vidro)
+    ui.painter().rect_stroke(
+        rect.shrink(0.6),
+        rad,
+        egui::Stroke::new(
+            1.0_f32,
+            if selected {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+            } else {
+                border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if !selected {
+        ui.painter().rect_stroke(
+            rect,
+            rad,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // grupo [ícone] texto centralizado
+    if show_label {
+        let content_w = icon_w + gap + probe.size().x;
+        let x0 = rect.center().x - content_w * 0.5;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(x0 + icon_w * 0.5, rect.center().y),
+            egui::vec2(icon_w, icon_w),
+        );
+        paint_icon(ui.painter(), icon, icon_rect, fg);
+        let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+        ui.painter().galley(
+            egui::pos2(x0 + icon_w + gap, rect.center().y - g.size().y * 0.5 + 1.0),
+            g,
+            fg,
+        );
+    } else {
+        let icon_rect = egui::Rect::from_center_size(
+            rect.center(),
+            egui::vec2(icon_w, icon_w),
+        );
+        paint_icon(ui.painter(), icon, icon_rect, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if show_label {
+        resp
+    } else {
+        resp.on_hover_text(label)
+    }
+}
+
+/// busca global com visual de pílula: ícone à esquerda, borda que acende
+/// no foco e glow externo suave. Retorna a Response do TextEdit.
+fn search_box(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response {
+    use egui::{Color32 as C, Rect, pos2, vec2};
+    let h = 36.0_f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), egui::Sense::hover());
+    let edit_id = egui::Id::new("global_search_edit");
+    let focused_now = ui.memory(|m| m.has_focus(edit_id));
+    let hov_raw = ui.rect_contains_pointer(rect) || focused_now;
+    let hov = ui.ctx().animate_bool(egui::Id::new("search_hov"), hov_raw);
+    let focus = ui.ctx().animate_bool(egui::Id::new("search_focus"), focused_now);
+    let rad = egui::CornerRadius::same(18);
+    let bg = mix_color(
+        mix_color(
+            C::from_rgb(18, 20, 32),
+            C::from_rgb(27, 30, 46),
+            hov,
+        ),
+        C::from_rgb(34, 30, 42),
+        focus,
+    );
+    let border = mix_color(
+        mix_color(
+            C::from_rgb(48, 52, 76),
+            C::from_rgb(88, 95, 134),
+            hov,
+        ),
+        C::from_rgb(229, 9, 20),
+        focus,
+    );
+    if focus > 0.01 || hov > 0.01 {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(20),
+            egui::Stroke::new(
+                3.0_f32,
+                C::from_rgba_unmultiplied(
+                    229,
+                    9,
+                    20,
+                    (30.0 * hov + 55.0 * focus) as u8,
+                ),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
+    ui.painter().rect_filled(rect, rad, bg);
+    ui.painter().rect_stroke(
+        rect,
+        rad,
+        egui::Stroke::new(1.0 + 0.4 * focus, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_col = mix_color(
+        mix_color(C::from_rgb(122, 128, 156), C::from_rgb(198, 204, 228), hov),
+        C::from_rgb(255, 96, 108),
+        focus,
+    );
+    paint_icon(
+        ui.painter(),
+        Icon::Search,
+        Rect::from_center_size(pos2(rect.min.x + 20.0, rect.center().y), vec2(15.0, 15.0)),
+        icon_col,
+    );
+    ui.put(
+        Rect::from_min_max(
+            pos2(rect.min.x + 35.0, rect.min.y + 2.0),
+            pos2(rect.max.x - 10.0, rect.max.y - 2.0),
+        ),
+        egui::TextEdit::singleline(text)
+            .id(edit_id)
+            .frame(false)
+            .margin(egui::Margin::symmetric(0, 4))
+            .desired_width((width - 45.0).max(60.0))
+            .hint_text(
+                egui::RichText::new("Buscar títulos…")
+                    .size(13.0)
+                    .color(C::from_rgb(112, 118, 146)),
+            )
+            .text_color(C::from_rgb(238, 240, 248)),
+    )
+}
+
+fn paint_refresh_icon(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: egui::Color32,
+    angle: f32,
+) {
+    let start = angle - 0.5;
+    let end = angle + 4.4;
+    let n = 20usize;
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let a = start + (end - start) * i as f32 / n as f32;
+        pts.push(center + egui::vec2(a.cos() * radius, a.sin() * radius));
+    }
+    let stroke = egui::Stroke::new(1.9_f32, color);
+    let tip = *pts.last().unwrap();
+    let tangent = egui::vec2(-end.sin(), end.cos());
+    let back = -tangent;
+    let nrm = egui::vec2(-tangent.y, tangent.x);
+    let l = radius * 0.78;
+    p.add(egui::Shape::line(pts, stroke));
+    p.add(egui::Shape::line(
+        vec![tip + back * l + nrm * l * 0.62, tip, tip + back * l - nrm * l * 0.62],
+        stroke,
+    ));
+}
+
+fn refresh_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let g = ui.painter().layout_no_wrap(
         label.to_string(),
         egui::FontId::proportional(13.0),
         egui::Color32::WHITE,
     );
-    let size = probe.size() + egui::vec2(32.0 + icon_w + gap, 20.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hov = resp.hovered();
-    let (bg, fg) = if selected {
-        let k = if hov { 1.15_f32 } else { 1.0 };
-        (
-            egui::Color32::from_rgb(
-                (229.0 * k).min(255.0) as u8,
-                (9.0 * k).min(255.0) as u8,
-                (20.0 * k).min(255.0) as u8,
-            ),
-            egui::Color32::from_rgb(14, 14, 22),
-        )
-    } else {
-        (
-            if hov {
-                egui::Color32::from_rgb(58, 58, 80)
-            } else {
-                egui::Color32::from_rgb(32, 32, 46)
-            },
-            egui::Color32::from_rgb(230, 230, 240),
-        )
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(10), bg);
-    // grupo [ícone] texto centralizado
-    let content_w = icon_w + gap + probe.size().x;
-    let x0 = rect.center().x - content_w * 0.5;
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(x0 + icon_w * 0.5, rect.center().y - 1.0),
-        egui::vec2(icon_w, icon_w),
+    g.size().x + 47.0
+}
+
+/// Pinta o botão de atualizar num retângulo arbitrário (permite
+/// centralizá-lo na top bar sem entrar no fluxo do layout).
+fn paint_refresh_button(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    label: &str,
+    busy: bool,
+    resp: &egui::Response,
+) {
+    use egui::{Color32 as C, pos2};
+    let hov = ui
+        .ctx()
+        .animate_bool(resp.id.with("hov"), resp.hovered() || busy);
+    let rad = egui::CornerRadius::same(18);
+    let bg = mix_color(
+        C::from_rgb(24, 26, 40),
+        C::from_rgb(42, 46, 68),
+        hov,
     );
-    paint_icon(ui.painter(), icon, icon_rect, fg);
+    let border = if busy {
+        C::from_rgba_unmultiplied(255, 86, 98, (150.0 + 70.0 * hov) as u8)
+    } else {
+        mix_color(C::from_rgb(50, 54, 78), C::from_rgb(110, 118, 160), hov)
+    };
+    if busy || hov > 0.02 {
+        let t = ui.input(|i| i.time) as f32;
+        let pulse = if busy { 0.6 + 0.4 * (t * 4.0).sin().abs() } else { 0.55 };
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(20),
+            egui::Stroke::new(
+                2.4_f32,
+                C::from_rgba_unmultiplied(229, 9, 20, (46.0 * pulse * hov.max(0.45)) as u8),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
+    ui.painter().rect_filled(rect, rad, bg);
+    ui.painter().rect_stroke(
+        rect,
+        rad,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let t = ui.input(|i| i.time) as f32;
+    let icon_col = if busy {
+        C::from_rgb(255, 100, 112)
+    } else {
+        mix_color(C::from_rgb(184, 190, 214), C::WHITE, hov)
+    };
+    paint_refresh_icon(
+        ui.painter(),
+        pos2(rect.min.x + 19.0, rect.center().y),
+        6.4,
+        icon_col,
+        if busy { t * 4.6 } else { 0.0 },
+    );
+    let fg = mix_color(C::from_rgb(214, 218, 236), C::WHITE, hov);
     let g = ui.painter().layout_no_wrap(
         label.to_string(),
         egui::FontId::proportional(13.0),
         fg,
     );
     ui.painter().galley(
-        egui::pos2(x0 + icon_w + gap, rect.center().y - g.size().y * 0.5 + 1.0),
+        pos2(rect.min.x + 33.0, rect.center().y - g.size().y * 0.5 + 1.0),
         g,
         fg,
     );
-    if hov {
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
 }
 
 /// Som de "concluído" — Asterisk do Windows via .NET, assíncrono
@@ -9121,27 +10441,119 @@ impl eframe::App for LauncherApp {
                     ));
                 }
             }
-            // fade-out nos últimos 400ms — compartilhado com os feixes
-            let fade = ((SPLASH_SECS - splash_elapsed) / 0.4).clamp(0.0, 1.0);
+            // fade-in suave + fade-out nos últimos 450ms
+            let fin = (splash_elapsed / 0.6).clamp(0.0, 1.0);
+            let fin = fin * fin * (3.0 - 2.0 * fin);
+            let fout = ((SPLASH_SECS - splash_elapsed) / 0.45).clamp(0.0, 1.0);
+            let fade = fin.min(fout);
+            // leve zoom de entrada na logo
+            let zoom = 0.94 + 0.06 * fin;
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 10, 14)))
+                .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(8, 9, 15)))
                 .show(ctx, |ui| {
+                    let full = ui.max_rect();
+                    let cx = full.center().x;
+                    let cy = full.center().y - full.height() * 0.04;
+                    let pulse = 0.82 + 0.18 * (splash_elapsed * 1.6).sin();
+                    // iluminação ambiente do fundo: halos vermelho e azul
+                    paint_radial_glow(
+                        ui.painter(),
+                        egui::pos2(cx, cy),
+                        full.width() * 0.42,
+                        full.height() * 0.36,
+                        egui::Color32::from_rgb(229, 9, 20),
+                        (34.0 * pulse * fade) as u8,
+                    );
+                    paint_radial_glow(
+                        ui.painter(),
+                        egui::pos2(cx - full.width() * 0.18, cy),
+                        full.width() * 0.30,
+                        full.height() * 0.28,
+                        egui::Color32::from_rgb(80, 60, 200),
+                        (30.0 * fade) as u8,
+                    );
                     // feixes de projetor atrás da logo
                     paint_projector_fx(ui, splash_elapsed, fade);
                     ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.32);
+                        ui.add_space(ui.available_height() * 0.30);
                         if let Some(t) = &self.splash_tex {
+                            let size = egui::vec2(560.0 * zoom, 224.0 * zoom);
                             ui.add(
-                                egui::Image::new((t.id(), egui::vec2(560.0, 224.0)))
+                                egui::Image::new((t.id(), size))
                                     .tint(egui::Color32::WHITE.gamma_multiply(fade)),
                             );
                         } else {
                             ui.label(
                                 egui::RichText::new("Comando Filmes")
-                                    .size(42.0)
-                                    .color(egui::Color32::WHITE),
+                                    .size(44.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE.gamma_multiply(fade)),
                             );
                         }
+                        ui.add_space(12.0);
+                        // barra de carregamento fina com ponta luminosa
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(240.0, 4.0),
+                            egui::Sense::hover(),
+                        );
+                        let prog = (splash_elapsed / SPLASH_SECS).clamp(0.0, 1.0);
+                        let bp = ui.painter();
+                        bp.rect_filled(
+                            bar_rect,
+                            egui::CornerRadius::same(2),
+                            egui::Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (26.0 * fade) as u8,
+                            ),
+                        );
+                        if prog > 0.01 {
+                            let fill = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                egui::vec2(bar_rect.width() * prog, bar_rect.height()),
+                            );
+                            bp.rect_filled(
+                                fill,
+                                egui::CornerRadius::same(2),
+                                egui::Color32::from_rgba_unmultiplied(
+                                    229,
+                                    9,
+                                    20,
+                                    (255.0 * fade) as u8,
+                                ),
+                            );
+                            let tip = egui::pos2(fill.max.x, fill.center().y);
+                            paint_radial_glow(
+                                bp,
+                                tip,
+                                22.0,
+                                9.0,
+                                ACCENT_SOFT,
+                                (150.0 * fade) as u8,
+                            );
+                            bp.circle_filled(
+                                tip,
+                                2.6,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    255,
+                                    210,
+                                    214,
+                                    (255.0 * fade) as u8,
+                                ),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("PREPARANDO A SUA BIBLIOTECA")
+                                .size(12.0)
+                                .color(egui::Color32::from_rgba_unmultiplied(
+                                    196,
+                                    200,
+                                    222,
+                                    (210.0 * fade) as u8,
+                                )),
+                        );
                     });
                 });
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
@@ -9215,79 +10627,214 @@ impl eframe::App for LauncherApp {
         // ---- top bar ----
         self.refresh_autocomplete();
         let poster_res = self.poster_resolver(ctx);
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // logo: '>' play + '_' cursor (mesmo desenho do icon.ico)
-                let (logo_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(30.0, 30.0),
-                    egui::Sense::hover(),
-                );
+        egui::TopBottomPanel::top("top")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(11, 12, 19))
+                    .inner_margin(egui::Margin::symmetric(14, 9)),
+            )
+            .show(ctx, |ui| {
+                // fundo em gradiente + linha de luz inferior (desenhados antes
+                // dos widgets para ficarem atrás deles)
+                let full_top = ui.max_rect().expand2(egui::vec2(14.0, 9.0));
                 {
-                    let p = ui.painter();
-                    let lr = egui::CornerRadius::same(8);
-                    p.rect_filled(
-                        logo_rect,
-                        lr,
-                        egui::Color32::from_rgb(23, 23, 31),
+                    let bgp = ui.painter().with_clip_rect(ctx.screen_rect());
+                    paint_vertical_gradient(
+                        &bgp,
+                        full_top,
+                        egui::Color32::from_rgb(16, 17, 28),
+                        egui::Color32::from_rgb(8, 9, 15),
                     );
-                    p.rect_stroke(
-                        logo_rect,
-                        lr,
-                        egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-                        ),
-                        egui::StrokeKind::Inside,
+                    paint_radial_glow(
+                        &bgp,
+                        egui::pos2(full_top.center().x, full_top.max.y),
+                        full_top.width() * 0.30,
+                        12.0,
+                        egui::Color32::from_rgb(229, 9, 20),
+                        24,
                     );
-                    // coordenadas no espaço 512x512 do ícone, escaladas p/ o rect
-                    let k = logo_rect.width() / 512.0;
-                    let map = |x: f32, y: f32| {
-                        logo_rect.min + egui::vec2(x * k, y * k)
-                    };
-                    // triângulo play (vermelho)
-                    let tri = vec![
-                        map(122.5, 161.0),
-                        map(122.5, 351.0),
-                        map(355.0, 256.0),
-                    ];
-                    p.add(egui::Shape::convex_polygon(
-                        tri,
-                        ACCENT,
-                        egui::Stroke::NONE,
-                    ));
-                    // cursor '_' (branco)
-                    p.rect_filled(
-                        egui::Rect::from_min_max(map(345.0, 300.0), map(450.0, 334.0)),
-                        egui::CornerRadius::same(2),
-                        egui::Color32::from_rgb(240, 240, 248),
+                    bgp.line_segment(
+                        [
+                            full_top.left_bottom(),
+                            full_top.right_bottom(),
+                        ],
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 42, 64)),
                     );
                 }
-                ui.separator();
-                ui.add_space(4.0);
-                if tab_button(ui, Icon::Home, "Início", matches!(self.page, Page::Home)).clicked() {
-                    self.go_page(Page::Home, AnimMode::Tab, None);
-                    ctx.request_repaint();
-                }
-                if tab_button(ui, Icon::Search, "Explorar", matches!(self.page, Page::Explore)).clicked() {
-                    self.go_page(Page::Explore, AnimMode::Tab, None);
-                    // entrar no Explorar dispara o sync do catálogo em background
-                    self.maybe_sync_catalog();
-                    ctx.request_repaint();
-                }
-                if tab_button(ui, Icon::Star, "Favoritos", matches!(self.page, Page::Favorites)).clicked() {
-                    self.go_page(Page::Favorites, AnimMode::Tab, None);
-                    ctx.request_repaint();
-                }
+                // botão "Atualizar catálogo" sempre no topo CENTRAL da
+                // janela: posição recalculada a cada resize e rótulo/abas
+                // adaptativos pra nunca colidir com busca ou navegação.
+                let bar_rect = ui.max_rect();
+                let screen_w = ctx.screen_rect().width();
                 let dl_label = if self.downloads.is_empty() {
                     "Downloads".to_string()
                 } else {
                     format!("Downloads ({})", self.downloads.len())
                 };
-                if tab_button(ui, Icon::Download, &dl_label, matches!(self.page, Page::Downloads)).clicked() {
+                let upd_label_full = "Atualizar catálogo";
+                let upd_label_short = "Atualizar";
+                let tab_probe = |label: &str| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            label.to_string(),
+                            egui::FontId::proportional(13.5),
+                            egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                };
+                // largura natural das abas com rótulo + logo/divisor
+                let full_tabs_w = 57.0
+                    + tab_probe("Início")
+                    + tab_probe("Explorar")
+                    + tab_probe("Favoritos")
+                    + tab_probe(&dl_label)
+                    + tab_probe("Baixados")
+                    + 5.0 * 53.0
+                    + 4.0 * 7.0;
+                let center_x = bar_rect.center().x;
+                let full_btn_w = refresh_button_width(ui, upd_label_full);
+                let short_btn_w = refresh_button_width(ui, upd_label_short);
+                let search_w = (screen_w * 0.24).clamp(150.0, 260.0);
+                let search_left = bar_rect.max.x - search_w;
+                let show_tab_labels = bar_rect.min.x + full_tabs_w
+                    <= center_x - full_btn_w * 0.5 - 12.0;
+                let use_full_label = center_x + full_btn_w * 0.5 + 12.0
+                    <= search_left
+                    && bar_rect.min.x + 280.0 <= center_x - full_btn_w * 0.5;
+                let (upd_label, upd_w) = if use_full_label {
+                    (upd_label_full, full_btn_w)
+                } else {
+                    (upd_label_short, short_btn_w)
+                };
+                let btn_rect = egui::Rect::from_center_size(
+                    egui::pos2(center_x, bar_rect.center().y),
+                    egui::vec2(upd_w, 36.0),
+                );
+                let busy = self.fetch_running;
+                let refresh_resp = ui.interact(
+                    btn_rect,
+                    egui::Id::new("top_refresh_catalog"),
+                    egui::Sense::click(),
+                );
+                paint_refresh_button(ui, btn_rect, upd_label, busy, &refresh_resp);
+                let tip = if busy {
+                    if self.loading_total > 0 {
+                        format!(
+                            "Atualizando catálogo… {} de {} páginas",
+                            self.loading_pages, self.loading_total
+                        )
+                    } else {
+                        "Conectando ao site do catálogo…".to_string()
+                    }
+                } else {
+                    "Busca títulos novos no site e atualiza o catálogo em background"
+                        .to_string()
+                };
+                let refresh_resp = refresh_resp.on_hover_text(tip);
+                if refresh_resp.clicked() && !busy {
+                    self.refresh_catalog();
+                    ctx.request_repaint();
+                }
+                if busy {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    // logo: '>' play + '_' cursor (mesmo desenho do icon.ico)
+                    let (logo_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(32.0, 32.0),
+                        egui::Sense::hover(),
+                    );
+                    {
+                        let p = ui.painter();
+                        paint_radial_glow(
+                            p,
+                            logo_rect.center(),
+                            30.0,
+                            30.0,
+                            egui::Color32::from_rgb(229, 9, 20),
+                            52,
+                        );
+                        let lr = egui::CornerRadius::same(10);
+                        p.rect_filled(
+                            logo_rect,
+                            lr,
+                            egui::Color32::from_rgb(26, 28, 45),
+                        );
+                        p.rect_stroke(
+                            logo_rect,
+                            lr,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.rect_stroke(
+                            logo_rect.expand(1.5),
+                            egui::CornerRadius::same(12),
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(255, 60, 76, 55),
+                            ),
+                            egui::StrokeKind::Outside,
+                        );
+                        // coordenadas no espaço 512x512 do ícone, escaladas p/ o rect
+                        let k = logo_rect.width() / 512.0;
+                        let map = |x: f32, y: f32| {
+                            logo_rect.min + egui::vec2(x * k, y * k)
+                        };
+                        // triângulo play (vermelho)
+                        let tri = vec![
+                            map(122.5, 161.0),
+                            map(122.5, 351.0),
+                            map(355.0, 256.0),
+                        ];
+                        p.add(egui::Shape::convex_polygon(
+                            tri,
+                            ACCENT,
+                            egui::Stroke::NONE,
+                        ));
+                        // cursor '_' (branco)
+                        p.rect_filled(
+                            egui::Rect::from_min_max(map(345.0, 300.0), map(450.0, 334.0)),
+                            egui::CornerRadius::same(2),
+                            egui::Color32::from_rgb(244, 245, 252),
+                        );
+                    }
+                    // divisor vertical sutil
+                    let (div_r, _) = ui.allocate_exact_size(
+                        egui::vec2(1.0, 24.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(
+                        div_r,
+                        egui::CornerRadius::same(1),
+                        egui::Color32::from_rgb(44, 48, 72),
+                    );
+                    ui.add_space(3.0);
+                if tab_button_ex(ui, Icon::Home, "Início", matches!(self.page, Page::Home), show_tab_labels).clicked() {
+                    self.go_page(Page::Home, AnimMode::Tab, None);
+                    ctx.request_repaint();
+                }
+                if tab_button_ex(ui, Icon::Search, "Explorar", matches!(self.page, Page::Explore), show_tab_labels).clicked() {
+                    self.go_page(Page::Explore, AnimMode::Tab, None);
+                    // entrar no Explorar dispara o sync do catálogo em background
+                    self.maybe_sync_catalog();
+                    ctx.request_repaint();
+                }
+                if tab_button_ex(ui, Icon::Star, "Favoritos", matches!(self.page, Page::Favorites), show_tab_labels).clicked() {
+                    self.go_page(Page::Favorites, AnimMode::Tab, None);
+                    ctx.request_repaint();
+                }
+                if tab_button_ex(ui, Icon::Download, &dl_label, matches!(self.page, Page::Downloads), show_tab_labels).clicked() {
                     self.go_page(Page::Downloads, AnimMode::Tab, None);
                     ctx.request_repaint();
                 }
-                if tab_button(ui, Icon::Check, "Baixados", matches!(self.page, Page::Downloaded)).clicked() {
+                if tab_button_ex(ui, Icon::Check, "Baixados", matches!(self.page, Page::Downloaded), show_tab_labels).clicked() {
                     self.go_page(Page::Downloaded, AnimMode::Tab, None);
                     ctx.request_repaint();
                 }
@@ -9295,12 +10842,10 @@ impl eframe::App for LauncherApp {
                 // busca global (vai para pending_filters, aplicada com "Aplicar filtros")
                 // + autocomplete com capas dos títulos correspondentes
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let sw = search_w.min(ui.available_width().max(132.0));
                     let mut s = self.pending_filters.search.clone();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut s)
-                            .hint_text("buscar título…")
-                            .desired_width(220.0),
-                    );
+                    let resp = search_box(ui, &mut s, sw);
                     if resp.changed() {
                         self.pending_filters.search = s.clone();
                     }
@@ -9431,17 +10976,34 @@ impl eframe::App for LauncherApp {
                 });
             });
         });
-
-        // ---- rail de navegação lateral (só janela larga) ----
+// ---- rail de navegação lateral (só janela larga) ----
         // ícones finos à esquerda — libera a top bar e parece app
         if ctx.screen_rect().width() > 1180.0 {
             egui::SidePanel::left("navrail")
-                .exact_width(54.0)
+                .exact_width(58.0)
+                .resizable(false)
+                .show_separator_line(false)
                 .frame(
-                    egui::Frame::NONE.fill(egui::Color32::from_rgb(13, 13, 19)),
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(11, 12, 19))
+                        .inner_margin(egui::Margin::symmetric(8, 10)),
                 )
                 .show(ctx, |ui| {
-                    ui.add_space(10.0);
+                    let full_rail = ui.max_rect().expand2(egui::vec2(8.0, 10.0));
+                    {
+                        let rp = ui.painter().with_clip_rect(ctx.screen_rect());
+                        paint_vertical_gradient(
+                            &rp,
+                            full_rail,
+                            egui::Color32::from_rgb(15, 16, 27),
+                            egui::Color32::from_rgb(8, 9, 15),
+                        );
+                        rp.line_segment(
+                            [full_rail.right_top(), full_rail.right_bottom()],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 40, 62)),
+                        );
+                    }
+                    ui.add_space(4.0);
                     let entries: [(Icon, &str, Page); 5] = [
                         (Icon::Home, "Início", Page::Home),
                         (Icon::Search, "Explorar", Page::Explore),
@@ -9459,43 +11021,89 @@ impl eframe::App for LauncherApp {
                                 | (Page::Downloaded, Page::Downloaded)
                         );
                         let (r, resp) = ui.allocate_exact_size(
-                            egui::vec2(40.0, 40.0),
+                            egui::vec2(42.0, 42.0),
                             egui::Sense::click(),
                         );
+                        let hov = ui
+                            .ctx()
+                            .animate_bool(resp.id.with("hov"), resp.hovered());
                         let rr = egui::Rect::from_center_size(
                             r.center(),
-                            egui::vec2(38.0, 38.0),
+                            egui::vec2(42.0, 42.0),
                         );
+                        let rad = egui::CornerRadius::same(13);
                         if sel {
+                            paint_radial_glow(
+                                ui.painter(),
+                                rr.center(),
+                                31.0,
+                                31.0,
+                                ACCENT,
+                                42,
+                            );
                             ui.painter().rect_filled(
                                 rr,
-                                egui::CornerRadius::same(10),
+                                rad,
                                 egui::Color32::from_rgba_unmultiplied(
                                     ACCENT.r(),
                                     ACCENT.g(),
                                     ACCENT.b(),
-                                    45,
+                                    (40.0 + 10.0 * hov) as u8,
                                 ),
                             );
+                            ui.painter().rect_stroke(
+                                rr,
+                                rad,
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(255, 96, 108, 115),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            // barrinha indicadora à esquerda do rail
+                            let ind = egui::Rect::from_min_size(
+                                egui::pos2(full_rail.min.x + 2.0, rr.center().y - 11.0),
+                                egui::vec2(3.0, 22.0),
+                            );
+                            paint_radial_glow(
+                                ui.painter(),
+                                ind.center(),
+                                11.0,
+                                18.0,
+                                ACCENT_SOFT,
+                                95,
+                            );
+                            ui.painter().rect_filled(
+                                ind,
+                                egui::CornerRadius::same(2),
+                                egui::Color32::from_rgb(255, 86, 98),
+                            );
+                        } else if hov > 0.01 {
+                            ui.painter().rect_filled(
+                                rr,
+                                rad,
+                                egui::Color32::from_white_alpha((15.0 * hov) as u8),
+                            );
                         }
-                        paint_icon(
-                            ui.painter(),
-                            icon,
-                            rr.shrink(9.0),
-                            if sel {
-                                ACCENT
-                            } else {
-                                egui::Color32::from_gray(140)
-                            },
-                        );
+                        let icon_col = if sel {
+                            egui::Color32::from_rgb(255, 92, 104)
+                        } else {
+                            mix_color(
+                                egui::Color32::from_rgb(140, 146, 172),
+                                egui::Color32::from_rgb(238, 240, 250),
+                                hov,
+                            )
+                        };
+                        paint_icon(ui.painter(), icon, rr.shrink(11.0), icon_col);
                         if resp.hovered() {
                             resp.clone().on_hover_text(label);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if resp.clicked() {
                             self.go_page(page, AnimMode::Tab, None);
                             ctx.request_repaint();
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                     }
                 });
         }
@@ -9510,9 +11118,15 @@ impl eframe::App for LauncherApp {
             };
             egui::SidePanel::left(panel_id)
                 .resizable(true)
-                .default_width(230.0)
+                .default_width(252.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(12, 13, 21))
+                        .inner_margin(egui::Margin::symmetric(12, 12)),
+                )
                 .show(ctx, |ui| {
-                    ui.heading("Filtros");
+                    page_heading(ui, "Filtros");
+                    ui.add_space(4.0);
                     self.sidebar(ui);
                 });
         }
@@ -9588,6 +11202,9 @@ impl eframe::App for LauncherApp {
                 );
             }
         });
+
+        // ---- feedback global da atualização do catálogo ----
+        self.draw_sync_feedback(ctx);
 
         // ---- toast: pill escura com barra accent + slide-in ----
         if let Some((msg, t0)) = &self.toast {
