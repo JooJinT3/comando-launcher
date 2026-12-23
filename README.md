@@ -56,7 +56,7 @@
 
 ### Release Mais Recente
 
-[**v0.1.2 - Auto-atualização via GitHub**](https://github.com/JooJinT3/comando-launcher/releases/tag/v0.1.2)
+[**v1.0.0 - Versão final**](https://github.com/JooJinT3/comando-launcher/releases/tag/v1.0.0)
 
 - Executável: `comando-launcher.exe` (33.4 MB)
 - Windows 10+
