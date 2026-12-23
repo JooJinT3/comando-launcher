@@ -7,6 +7,7 @@ mod genre;
 mod image_cache;
 mod model;
 mod poster;
+mod selfupdate;
 mod torrent;
 mod tmdb;
 mod mal;
@@ -17,6 +18,10 @@ use api::Api;
 use app::LauncherApp;
 
 fn main() -> eframe::Result<()> {
+    // se houver uma versão mais nova no GitHub, baixa e reinicia com ela
+    if selfupdate::maybe_self_update() {
+        std::process::exit(0);
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([960.0, 600.0])
