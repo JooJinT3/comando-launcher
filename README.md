@@ -56,10 +56,11 @@
 
 ### Release Mais Recente
 
-[**v0.1.0 - Captação de capas e Interface refinada**](https://github.com/JooJinT3/comando-launcher/releases/tag/v0.1.0)
+[**v0.1.2 - Auto-atualização via GitHub**](https://github.com/JooJinT3/comando-launcher/releases/tag/v0.1.2)
 
-- Executável: `comando-launcher.exe` (27.5 MB)
+- Executável: `comando-launcher.exe` (33.4 MB)
 - Windows 10+
+- Atualização automática: ao iniciar, o app verifica a release mais recente no GitHub e reinicia com o novo EXE, se houver uma versão mais nova.
 
 ### Alternativa (Compilação Fonte)
 
